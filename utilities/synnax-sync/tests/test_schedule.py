@@ -9,14 +9,13 @@ from unittest.mock import patch
 
 import synnax as sy
 
-from synnax_sync import (
+from synnax_sync import SyncResult
+from synnax_sync.cli import _parse_timestamp, main
+from synnax_sync.schedule import (
     DEFAULT_LOOKBACK,
-    SyncResult,
-    _parse_timestamp,
     _save_checkpoint,
     _scheduled_start,
     _state_path,
-    main,
 )
 
 
@@ -66,9 +65,9 @@ class ScheduleTest(unittest.TestCase):
             TemporaryDirectory() as directory,
             chdir(directory),
             patch.dict(os.environ, env, clear=True),
-            patch("synnax_sync.sy.Synnax"),
-            patch("synnax_sync._preview") as preview,
-            patch("synnax_sync.sync", return_value=SyncResult()) as copy,
+            patch("synnax_sync.cli.sy.Synnax"),
+            patch("synnax_sync.cli._preview") as preview,
+            patch("synnax_sync.cli.sync", return_value=SyncResult()) as copy,
             redirect_stdout(StringIO()),
             redirect_stderr(StringIO()),
         ):

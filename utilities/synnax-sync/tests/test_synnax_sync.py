@@ -14,7 +14,8 @@ from uuid import uuid4
 import numpy as np
 import synnax as sy
 
-from synnax_sync import SyncResult, _parse_timestamp, main, sync
+from synnax_sync import SyncResult, sync
+from synnax_sync.cli import _parse_timestamp, main
 
 
 def connect(side: str) -> sy.Synnax:
@@ -76,8 +77,8 @@ class ConfigurationTest(unittest.TestCase):
                         "--no-source-secure",
                     ],
                 ),
-                patch("synnax_sync.sy.Synnax") as connect_cores,
-                patch("synnax_sync.sync", return_value=SyncResult()),
+                patch("synnax_sync.cli.sy.Synnax") as connect_cores,
+                patch("synnax_sync.cli.sync", return_value=SyncResult()),
                 redirect_stdout(StringIO()),
             ):
                 self.assertEqual(main(), 0)

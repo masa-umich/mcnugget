@@ -31,8 +31,8 @@ uv run --locked synnax-sync --headless --state-dir ./.synnax-sync-state/ebox
 
 The first scheduled run looks back 24 hours. Later runs catch up from the last
 successful backup, up to three months. Edit `MAX_SCHEDULED_LOOKBACK_MONTHS` at
-the top of `synnax_sync/__init__.py` to change the limit. Use an explicit `--start` for
-older backfills.
+the top of `synnax_sync/schedule.py` to change the limit. Use an explicit
+`--start` for older backfills.
 
 ## Run from Python
 
