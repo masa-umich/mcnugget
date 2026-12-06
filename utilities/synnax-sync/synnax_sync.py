@@ -2,6 +2,7 @@
 # /// script
 # requires-python = ">=3.13"
 # dependencies = [
+#     "filelock>=3,<4",
 #     "numpy>=2,<3",
 #     "python-dotenv>=1,<2",
 #     "synnax>=0.49,<0.50",
@@ -14,24 +15,35 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import re
 import sys
+from calendar import monthrange
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from getpass import getpass
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from time import monotonic
 
 import numpy as np
 import synnax as sy
 from dotenv import dotenv_values
+from filelock import FileLock, Timeout
 from synnax.framer.writer import WriterMode
 from tqdm import tqdm
 
 DEFAULT_CHUNK_SIZE = 100_000
+MAX_SCHEDULED_LOOKBACK_MONTHS = 3
+DEFAULT_LOOKBACK = 24 * sy.TimeSpan.HOUR
+DEFAULT_STATE_DIR = Path(".synnax-sync-state")
+EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+NANOSECONDS_PER_SECOND = 1_000_000_000
 
 
 @dataclass
@@ -39,6 +51,13 @@ class SyncResult:
     channels: int = 0
     samples_written: int = 0
     bytes_written: int = 0
+
+
+@dataclass(frozen=True)
+class PlannedChannel:
+    source: sy.Channel
+    destination: sy.Channel | None
+    index_name: str | None
 
 
 def _can_copy(channel: sy.Channel) -> bool:
@@ -51,14 +70,16 @@ def _can_copy(channel: sy.Channel) -> bool:
     )
 
 
-def _channel_pairs(
+def _plan_channels(
     source: sy.Synnax, destination: sy.Synnax, names: Iterable[str] | None
-) -> list[tuple[sy.Channel, sy.Channel]]:
+) -> list[PlannedChannel]:
     source_channels = source.channels.retrieve(["*"])
     source_counts = Counter(channel.name for channel in source_channels)
     selected = {
         channel.name: channel for channel in source_channels if _can_copy(channel)
     }
+    if isinstance(names, str):
+        names = [names]
     if names is not None:
         names = list(dict.fromkeys(names))
         unavailable = set(names) - selected.keys()
@@ -86,34 +107,42 @@ def _channel_pairs(
         selected.values(), key=lambda channel: (not channel.is_index, channel.name)
     )
 
-    # Validate all existing metadata before creating any channels.
+    plan = []
     for channel in ordered:
         name = channel.name
         if source_counts[name] > 1 or destination_counts[name] > 1:
             raise ValueError(f"Channel name {name!r} is ambiguous")
-        if existing := destination_by_name.get(name):
+        index_name = index_names.get(name)
+        existing = destination_by_name.get(name)
+        if existing is not None:
             index = (
-                None if channel.is_index else destination_by_name.get(index_names[name])
+                destination_by_name.get(index_name) if index_name is not None else None
             )
             _validate_channel(channel, existing, index)
+        plan.append(PlannedChannel(channel, existing, index_name))
+    return plan
 
+
+def _prepare_channels(
+    destination: sy.Synnax, plan: list[PlannedChannel]
+) -> list[tuple[sy.Channel, sy.Channel]]:
+    prepared = {}
     pairs = []
-    for channel in ordered:
-        index = (
-            None if channel.is_index else destination_by_name[index_names[channel.name]]
-        )
-        existing = destination_by_name.get(channel.name)
-        if existing is None:
-            existing = destination.channels.create(
+    for entry in plan:
+        channel = entry.source
+        target = entry.destination
+        if target is None:
+            index = prepared[entry.index_name] if entry.index_name is not None else None
+            target = destination.channels.create(
                 name=channel.name,
                 data_type=channel.data_type,
                 is_index=channel.is_index,
                 index=index.key if index is not None else 0,
                 retrieve_if_name_exists=True,
             )
-            _validate_channel(channel, existing, index)
-            destination_by_name[channel.name] = existing
-        pairs.append((channel, existing))
+            _validate_channel(channel, target, index)
+        prepared[channel.name] = target
+        pairs.append((channel, target))
     return pairs
 
 
@@ -291,10 +320,8 @@ def sync(
         raise ValueError("Use a start before end and a positive chunk size")
     if source is destination:
         raise ValueError("Connect to separate source and destination clusters")
-    if isinstance(channels, str):
-        channels = [channels]
-
-    pairs = _channel_pairs(source, destination, channels)
+    plan = _plan_channels(source, destination, channels)
+    pairs = _prepare_channels(destination, plan)
     if on_start is not None:
         on_start(len(pairs))
     result = SyncResult()
@@ -336,13 +363,96 @@ def _parse_timestamp(value: str) -> int:
         if match is None:
             raise ValueError("Expected a full timestamp with a timezone")
         timestamp = datetime.fromisoformat(value)
-        elapsed = timestamp - datetime(1970, 1, 1, tzinfo=UTC)
+        elapsed = timestamp - EPOCH
         nanoseconds = int((match[1] or "").ljust(9, "0"))
-        return (elapsed // timedelta(seconds=1)) * 10**9 + nanoseconds
+        return (elapsed // timedelta(seconds=1)) * NANOSECONDS_PER_SECOND + nanoseconds
     except ValueError as exc:
         raise argparse.ArgumentTypeError(
             "Use epoch nanoseconds or an ISO 8601 timestamp with a timezone"
         ) from exc
+
+
+def _state_path(
+    directory: Path, source: dict, destination: dict, channels: list[str] | None
+) -> Path:
+    # Keep schedules for different endpoint pairs and channel selections independent.
+    fields = ("host", "port", "username", "secure")
+    route = [
+        [endpoint[field] for field in fields] for endpoint in (source, destination)
+    ]
+    selection = sorted(set(channels)) if channels is not None else None
+    key = hashlib.sha256(json.dumps([route, selection]).encode()).hexdigest()
+    return directory / f"{key}.checkpoint"
+
+
+def _lookback_limit(end: int) -> int:
+    seconds, nanoseconds = divmod(end, NANOSECONDS_PER_SECOND)
+    date = EPOCH + timedelta(seconds=seconds)
+    year, month = divmod(
+        date.year * 12 + date.month - 1 - MAX_SCHEDULED_LOOKBACK_MONTHS, 12
+    )
+    month += 1
+    earlier = date.replace(
+        year=year, month=month, day=min(date.day, monthrange(year, month)[1])
+    )
+    return (
+        (earlier - EPOCH) // timedelta(seconds=1)
+    ) * NANOSECONDS_PER_SECOND + nanoseconds
+
+
+def _scheduled_start(state_path: Path, end: int) -> int:
+    default_start = end - int(DEFAULT_LOOKBACK)
+    try:
+        previous_end = int(state_path.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        return default_start
+    except ValueError as exc:
+        raise ValueError(f"Invalid backup checkpoint in {state_path}") from exc
+    limit = _lookback_limit(end)
+    if previous_end < limit:
+        print(
+            f"Checkpoint is older than the {MAX_SCHEDULED_LOOKBACK_MONTHS}-month "
+            "catch-up limit. Use an explicit time range for older data.",
+            file=sys.stderr,
+        )
+    return max(limit, min(previous_end, default_start))
+
+
+def _save_checkpoint(state_path: Path, end: int) -> None:
+    try:
+        previous_end = int(state_path.read_text(encoding="ascii"))
+    except FileNotFoundError:
+        previous_end = None
+    if previous_end is not None and previous_end >= end:
+        return
+
+    pending = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", dir=state_path.parent, encoding="ascii", delete=False
+        ) as file:
+            pending = Path(file.name)
+            file.write(f"{end}\n")
+        pending.replace(state_path)
+    finally:
+        if pending is not None:
+            pending.unlink(missing_ok=True)
+
+
+def _preview(
+    source: sy.Synnax,
+    destination: sy.Synnax,
+    time_range: sy.TimeRange,
+    channels: list[str] | None,
+) -> None:
+    plan = _plan_channels(source, destination, channels)
+    print(f"Backup window [{time_range.start}, {time_range.end})")
+    print("Channels planned for backup:")
+    for entry in plan:
+        action = "create" if entry.destination is None else "reuse"
+        index = f"  (index: {entry.index_name})" if entry.index_name is not None else ""
+        print(f"  {action:6} {entry.source.name}{index}")
+    print(f"{len(plan)} channels in preview. No samples read or written.")
 
 
 def _connection_options(
@@ -408,6 +518,17 @@ def _add_cli_arguments(
     parser.add_argument(
         "--headless", action="store_true", help="disable prompts and the progress bar"
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="preview the time window and channel changes",
+    )
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=settings.get("SYNNAX_SYNC_STATE_DIR", DEFAULT_STATE_DIR),
+        help="scheduled checkpoint directory (default .synnax-sync-state)",
+    )
 
 
 def main() -> int:
@@ -425,7 +546,7 @@ def main() -> int:
     args = parser.parse_args()
 
     end = args.end if args.end is not None else int(sy.TimeStamp.now())
-    start = args.start if args.start is not None else end - int(24 * sy.TimeSpan.HOUR)
+    start = args.start if args.start is not None else end - int(DEFAULT_LOOKBACK)
     if start >= end:
         parser.error("--start must be before --end")
 
@@ -447,8 +568,27 @@ def main() -> int:
             parser.error("Use separate source and destination endpoints")
 
         with ExitStack() as stack:
+            checkpoint = None
+            if args.headless and args.start is None and args.end is None:
+                checkpoint = _state_path(
+                    args.state_dir, source_options, destination_options, args.channel
+                )
+                if not args.dry_run:
+                    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+                    route_lock = _state_path(
+                        args.state_dir, source_options, destination_options, None
+                    ).with_suffix(".lock")
+                    stack.enter_context(FileLock(route_lock, timeout=0))
+                    end = int(sy.TimeStamp.now())
+                start = _scheduled_start(checkpoint, end)
+
             source = stack.enter_context(closing(sy.Synnax(**source_options)))
             destination = stack.enter_context(closing(sy.Synnax(**destination_options)))
+            time_range = sy.TimeRange(start, end)
+            if args.dry_run:
+                _preview(source, destination, time_range, args.channel)
+                return 0
+
             progress = stack.enter_context(
                 tqdm(unit="channel", disable=args.headless or not sys.stderr.isatty())
             )
@@ -471,16 +611,24 @@ def main() -> int:
             result = sync(
                 source,
                 destination,
-                sy.TimeRange(start, end),
+                time_range,
                 args.channel,
                 on_start=lambda total: progress.reset(total=total),
                 on_progress=update,
             )
+            if checkpoint is not None:
+                _save_checkpoint(checkpoint, end)
     except KeyboardInterrupt:
         print(
             "Sync interrupted. Re-run the same time range to resume.", file=sys.stderr
         )
         return 130
+    except Timeout:
+        print(
+            "A scheduled backup is already running for this configuration.",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:  # noqa: BLE001 - Synnax also returns plain Exception.
         print(f"Sync failed: {exc}", file=sys.stderr)
         return 1

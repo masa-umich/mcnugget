@@ -1,0 +1,28 @@
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+default:
+    @just --list
+
+# Run tests that don't need a Core.
+unit:
+    uv run --locked python -m unittest -v tests.test_schedule tests.test_synnax_sync.TimestampTest tests.test_synnax_sync.ConfigurationTest
+
+# Start two Synnax 0.49 test Cores.
+cores-up engine="podman":
+    uv run --locked python -m tests.cores start "{{engine}}"
+
+# Start a 0.49 source and a 0.62 destination.
+cores-up-mixed engine="podman":
+    uv run --locked python -m tests.cores start-mixed "{{engine}}"
+
+# Stop the test Cores.
+cores-down engine="podman":
+    uv run --locked python -m tests.cores stop "{{engine}}"
+
+# Run the full 0.49 suite with disposable test Cores.
+test engine="podman":
+    uv run --locked python -m tests.cores test "{{engine}}"
+
+# Check a running 0.49 source and 0.62 destination with both SDK versions.
+mixed-check:
+    uv run --locked python -m tests.mixed_core

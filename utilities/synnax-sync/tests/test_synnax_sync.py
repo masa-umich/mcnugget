@@ -185,9 +185,10 @@ class SyncIntegrationTest(unittest.TestCase):
                 "--channel",
                 status.name,
             ]
-            for expected in (17, 0):
-                run = subprocess.run(
-                    command,
+
+            def run_cli(*extra: str) -> str:
+                result = subprocess.run(
+                    [*command, *extra],
                     check=False,
                     env=env,
                     stdin=subprocess.DEVNULL,
@@ -195,8 +196,17 @@ class SyncIntegrationTest(unittest.TestCase):
                     text=True,
                     timeout=30,
                 )
-                self.assertEqual(run.returncode, 0, run.stderr)
-                self.assertIn(f"wrote {expected} samples", run.stdout)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            preview = run_cli("--dry-run")
+            self.assertIn(f"reuse  {temp.name}", preview)
+            self.assertIn(f"create {status.name}", preview)
+            self.assertIn("No samples read or written", preview)
+            self.assertEqual(destination.channels.retrieve([status.name]), [])
+
+            for expected in (17, 0):
+                self.assertIn(f"wrote {expected} samples", run_cli())
 
             # Discover stored channels without a filter and leave existing samples intact.
             self.assertEqual(sync(source, destination, time_range).samples_written, 0)
@@ -224,6 +234,52 @@ class SyncIntegrationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Destination samples conflict"):
                 sync(source, destination, time_range, [conflicting])
             self.assertEqual(list(destination.read(time_range, conflicting)), [2.0])
+
+            # Simulate missed scheduled runs with a sample outside the normal window.
+            older = start - int(48 * sy.TimeSpan.HOUR)
+            source.write(
+                older,
+                {
+                    index.key: sy.Series(older, data_type=sy.DataType.TIMESTAMP),
+                    temp.key: np.array([9.5]),
+                },
+            )
+            with TemporaryDirectory() as state_dir:
+                scheduled_command = [
+                    sys.executable,
+                    "-m",
+                    "synnax_sync",
+                    "--headless",
+                    "--channel",
+                    temp.name,
+                    "--state-dir",
+                    state_dir,
+                ]
+
+                def run_scheduled() -> str:
+                    result = subprocess.run(
+                        scheduled_command,
+                        check=False,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    return result.stdout
+
+                self.assertIn("wrote 0 samples", run_scheduled())
+                (checkpoint,) = Path(state_dir).glob("*.checkpoint")
+                checkpoint.write_text(
+                    str(older - int(sy.TimeSpan.HOUR)), encoding="ascii"
+                )
+                self.assertIn("wrote 2 samples", run_scheduled())
+                self.assertGreater(int(checkpoint.read_text(encoding="ascii")), older)
+                self.assertEqual(
+                    list(destination.read(sy.TimeRange(older, older + 1), temp.name)),
+                    [9.5],
+                )
 
 
 if __name__ == "__main__":
