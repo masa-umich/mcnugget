@@ -18,6 +18,17 @@ def main() -> int:
     parser.add_argument("--source-port", type=int, default=SOURCE_PORT)
     parser.add_argument("--destination-port", type=int, default=DESTINATION_PORT)
     args = parser.parse_args()
+    probe = [
+        "uv",
+        "run",
+        "--script",
+        "tests/current_core.py",
+        str(args.destination_port),
+    ]
+    readiness = subprocess.run(probe, check=False)
+    if readiness.returncode:
+        return readiness.returncode
+
     prefix = f"mixed_test_{uuid4().hex[:8]}"
     index_name = f"{prefix}_time"
     data_name = f"{prefix}_data"
@@ -49,13 +60,6 @@ def main() -> int:
         np.testing.assert_array_equal(source_values, [1.5, 2.5, 3.5])
     print("Seeded and read three samples on the 0.49 source.", flush=True)
 
-    probe = [
-        "uv",
-        "run",
-        "--script",
-        "tests/current_core.py",
-        str(args.destination_port),
-    ]
     transfer = subprocess.run(
         [
             sys.executable,

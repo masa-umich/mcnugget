@@ -63,6 +63,14 @@ def main() -> int:
             np.testing.assert_array_equal(
                 client.read(time_range, data_name).to_numpy(), values
             )
+    except sy.MissingLicense:
+        print(
+            "The 0.62 destination has no active license. Activate it in Synnax "
+            "Console or restart with the full signed key in mcnugget/.env "
+            "(SYNNAX_LICENSE_KEY).",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:  # noqa: BLE001 - Show the Core's API failure in this probe.
         print(f"Synnax 0.62 API: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1

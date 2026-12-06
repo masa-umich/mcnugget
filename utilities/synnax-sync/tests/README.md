@@ -8,6 +8,8 @@ Run from the `synnax-sync` directory.
 just unit
 just test
 just test docker
+just test --interactive
+just test docker -i
 just cores-up
 just cores-down
 ```
@@ -20,12 +22,19 @@ just cores-down
 
 Pass `docker` after any container recipe to use Docker.
 
+For the live demo, connect Synnax Console 0.49 to `127.0.0.1:19092` as `synnax`
+with password `seldon` and TLS off. Open a live line plot of
+`sync_demo_temperature` with a one-minute window, then press Enter in the
+terminal. After the tests, press Enter or Ctrl+C to stop the Cores.
+
 ## Requirements
 
 - [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer.
-- Just. Install with `uv tool install rust-just`.
+- Just 1.46 or later. Install with `uv tool install rust-just`.
 - [Podman](https://podman.io/) or [Docker](https://www.docker.com/), with its engine running and support for Linux AMD64 containers.
-- The mixed check needs a [signed Synnax license](https://docs.synnaxlabs.com/reference/enterprise/license). Set `SYNNAX_LICENSE_KEY` for destination MAC `02:5a:00:00:00:62` before starting the mixed pair.
+- The mixed check needs a [signed Synnax license](https://docs.synnaxlabs.com/reference/enterprise/license). Ask your organization's Synnax Portal admin for access. Run `just cores-up-mixed`, open the destination in Console, and follow **Activate on the portal**. Download the key for the destination container, which uses MAC `02:5a:00:00:00:62`.
+- Put `SYNNAX_LICENSE_KEY='your-signed-key'` in the Git-ignored `mcnugget/.env`,
+  then restart the mixed pair. An exported `SYNNAX_LICENSE_KEY` takes precedence.
 
 ## What runs
 

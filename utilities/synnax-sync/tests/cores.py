@@ -6,7 +6,12 @@ import shutil
 import socket
 import subprocess
 import sys
+from pathlib import Path
 from time import monotonic, sleep
+
+from dotenv import dotenv_values
+
+from tests.console_demo import run_console_demo
 
 SOURCE_PORT = 19091
 DESTINATION_PORT = 19092
@@ -16,6 +21,8 @@ LABEL = "org.masa.synnax-sync.tests=true"
 SOURCE_CONTAINER = "masa-synnax-sync-test-source"
 DESTINATION_CONTAINER = "masa-synnax-sync-test-destination"
 CURRENT_CORE_MAC = "02:5a:00:00:00:62"
+ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
+LICENSE_VAR = "SYNNAX_LICENSE_KEY"
 
 
 def _wait_for_port(port: int) -> None:
@@ -34,6 +41,25 @@ def _stop(engine: str, names: list[str]) -> None:
         subprocess.run([engine, "stop", *names], check=True)
 
 
+def _container_environment(engine: str, version: str) -> dict[str, str]:
+    env = dict(os.environ)
+    if version != CURRENT_VERSION:
+        env.pop(LICENSE_VAR, None)
+        return env
+    if LICENSE_VAR not in env:
+        license_key = dotenv_values(
+            ROOT_ENV, encoding="utf-8-sig", interpolate=False
+        ).get(LICENSE_VAR)
+        if license_key:
+            env[LICENSE_VAR] = license_key
+    if LICENSE_VAR in env and os.name != "nt" and engine.lower().endswith(".exe"):
+        # WSL forwards explicitly listed variables to Windows Docker/Podman.
+        forwarded = env.get("WSLENV", "").split(":") if env.get("WSLENV") else []
+        if not any(entry.split("/")[0] == LICENSE_VAR for entry in forwarded):
+            env["WSLENV"] = ":".join([*forwarded, LICENSE_VAR])
+    return env
+
+
 def _start(engine: str, destination_version: str) -> list[str]:
     running = []
     try:
@@ -41,6 +67,7 @@ def _start(engine: str, destination_version: str) -> list[str]:
             (SOURCE_CONTAINER, SOURCE_PORT, SOURCE_VERSION),
             (DESTINATION_CONTAINER, DESTINATION_PORT, destination_version),
         ):
+            env = _container_environment(engine, version)
             options = [
                 "--detach",
                 "--rm",
@@ -54,9 +81,12 @@ def _start(engine: str, destination_version: str) -> list[str]:
                 f"127.0.0.1:{port}:9090",
             ]
             if version == CURRENT_VERSION:
-                options.extend(["--mac-address", CURRENT_CORE_MAC])
-                if os.getenv("SYNNAX_LICENSE_KEY"):
-                    options.extend(["--env", "SYNNAX_LICENSE_KEY"])
+                # Rootless Podman defaults to networking that cannot set a fixed MAC.
+                options.extend(
+                    ["--network", "bridge", "--mac-address", CURRENT_CORE_MAC]
+                )
+                if env.get(LICENSE_VAR):
+                    options.extend(["--env", LICENSE_VAR])
             subprocess.run(
                 [
                     engine,
@@ -68,6 +98,7 @@ def _start(engine: str, destination_version: str) -> list[str]:
                     "--no-driver",
                     "--mem",
                 ],
+                env=env,
                 check=True,
             )
             running.append(name)
@@ -100,7 +131,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["start", "start-mixed", "stop", "test"])
     parser.add_argument("engine")
+    parser.add_argument("-i", "--interactive", action="store_true")
     args = parser.parse_args()
+    if args.interactive and args.action != "test":
+        parser.error("--interactive requires the test action")
     if not (engine := shutil.which(args.engine)):
         parser.error(f"Container engine {args.engine!r} was not found on PATH")
 
@@ -116,17 +150,33 @@ def main() -> int:
 
     version = CURRENT_VERSION if args.action == "start-mixed" else SOURCE_VERSION
     names = _start(engine, version)
-    if args.action != "test":
+    if args.action in {"start", "start-mixed"}:
         print(f"Source on port {SOURCE_PORT}, destination on port {DESTINATION_PORT}")
         return 0
 
     try:
+        if args.interactive:
+            print(
+                f"Synnax Console: source 127.0.0.1:{SOURCE_PORT}, "
+                f"destination 127.0.0.1:{DESTINATION_PORT}\n"
+                "Username synnax, password seldon, TLS off."
+            )
+            run_console_demo(SOURCE_PORT, DESTINATION_PORT)
         result = subprocess.run(
             [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"],
             check=False,
             env=test_environment(SOURCE_PORT, DESTINATION_PORT),
         )
+        if args.interactive:
+            print(f"Tests finished with exit code {result.returncode}.")
+            input("Press Enter or Ctrl+C to stop the Cores...")
         return result.returncode
+    except KeyboardInterrupt:
+        print("\nStopping test Cores.", file=sys.stderr)
+        return 130
+    except EOFError:
+        print("\nInteractive tests require a terminal with input.", file=sys.stderr)
+        return 1
     finally:
         _stop(engine, names)
 

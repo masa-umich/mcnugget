@@ -1,15 +1,3 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.13"
-# dependencies = [
-#     "filelock>=3,<4",
-#     "numpy>=2,<3",
-#     "python-dotenv>=1,<2",
-#     "synnax>=0.49,<0.50",
-#     "tqdm>=4.67,<5",
-# ]
-# ///
-
 """Copy stored Synnax samples between clusters."""
 
 from __future__ import annotations
@@ -259,6 +247,7 @@ def _copy_series(
     destination_channel: sy.Channel,
     series: sy.Series,
     chunk_size: int,
+    writer_mode: WriterMode,
 ) -> Iterator[tuple[int, int]]:
     timestamps = _series_timestamps(source, source_channel, series, chunk_size)
     if len(timestamps) != len(series) or np.any(timestamps[1:] <= timestamps[:-1]):
@@ -290,7 +279,7 @@ def _copy_series(
         with destination.open_writer(
             start=int(timestamps[start]),
             channels=[destination_channel.key],
-            mode=WriterMode.PERSIST,
+            mode=writer_mode,
             err_on_unauthorized=True,
             strict=True,
         ) as writer:
@@ -308,6 +297,7 @@ def sync(
     channels: Iterable[str] | None = None,
     *,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
+    stream_writes: bool = False,
     on_progress: Callable[[SyncResult], None] | None = None,
     on_start: Callable[[int], None] | None = None,
 ) -> SyncResult:
@@ -315,6 +305,7 @@ def sync(
 
     Channels are matched by name. Existing identical samples are skipped, and
     conflicting samples raise an error. Each completed write can be retried safely.
+    Set stream_writes to publish newly copied samples to live subscribers.
     """
     if time_range.start >= time_range.end or chunk_size <= 0:
         raise ValueError("Use a start before end and a positive chunk size")
@@ -322,6 +313,7 @@ def sync(
         raise ValueError("Connect to separate source and destination clusters")
     plan = _plan_channels(source, destination, channels)
     pairs = _prepare_channels(destination, plan)
+    writer_mode = WriterMode.PERSIST_STREAM if stream_writes else WriterMode.PERSIST
     if on_start is not None:
         on_start(len(pairs))
     result = SyncResult()
@@ -337,6 +329,7 @@ def sync(
                     destination_channel,
                     series,
                     chunk_size,
+                    writer_mode,
                 ):
                     result.samples_written += samples
                     result.bytes_written += size
@@ -638,7 +631,3 @@ def main() -> int:
         f"samples ({result.bytes_written:,} bytes) in {monotonic() - start_clock:.1f} s."
     )
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

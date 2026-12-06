@@ -10,6 +10,7 @@ uv run --locked synnax-sync --dry-run
 uv run --locked synnax-sync
 uv run --locked synnax-sync --start 2026-12-05T13:00:00Z --end 2026-12-05T14:00:00Z --channel temperature
 uv run --locked synnax-sync --help
+uv run --script synnax-sync.py --help
 ```
 
 Flags override exported environment variables, which override `.env` in the
@@ -30,7 +31,7 @@ uv run --locked synnax-sync --headless --state-dir ./.synnax-sync-state/ebox
 
 The first scheduled run looks back 24 hours. Later runs catch up from the last
 successful backup, up to three months. Edit `MAX_SCHEDULED_LOOKBACK_MONTHS` at
-the top of `synnax_sync.py` to change the limit. Use an explicit `--start` for
+the top of `synnax_sync/__init__.py` to change the limit. Use an explicit `--start` for
 older backfills.
 
 ## Run from Python
@@ -59,6 +60,7 @@ finally:
 just unit
 just test
 just test docker
+just test --interactive
 ```
 
 See the [test commands and requirements](tests/README.md) for the mixed-version check.

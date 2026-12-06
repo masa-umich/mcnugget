@@ -11,3 +11,4 @@
 **/.codex
 **/.ruff_cache
 *xlsx*
+/.env
