@@ -1,7 +1,12 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.13"
-# dependencies = ["numpy>=2,<3", "synnax>=0.49,<0.50", "tqdm>=4.67,<5"]
+# dependencies = [
+#     "numpy>=2,<3",
+#     "python-dotenv>=1,<2",
+#     "synnax>=0.49,<0.50",
+#     "tqdm>=4.67,<5",
+# ]
 # ///
 
 """Copy stored Synnax samples between clusters."""
@@ -22,6 +27,7 @@ from time import monotonic
 
 import numpy as np
 import synnax as sy
+from dotenv import dotenv_values
 from synnax.framer.writer import WriterMode
 from tqdm import tqdm
 
@@ -299,18 +305,21 @@ def _parse_timestamp(value: str) -> int:
 
 
 def _connection_options(
-    parser: argparse.ArgumentParser, args: argparse.Namespace, side: str
+    parser: argparse.ArgumentParser,
+    args: argparse.Namespace,
+    side: str,
+    password: str | None,
 ) -> dict:
     host = getattr(args, f"{side}_host")
     if not host:
         if side == "source" and not args.headless and sys.stdin.isatty():
             return {}
         parser.error(f"--{side}-host is required")
-    password_var = f"SYNNAX_SYNC_{side.upper()}_PASSWORD"
-    password = os.getenv(password_var)
     if not password:
         if args.headless or not sys.stdin.isatty():
-            parser.error(f"Set {password_var} for non-interactive use")
+            parser.error(
+                f"Set SYNNAX_SYNC_{side.upper()}_PASSWORD for non-interactive use"
+            )
         password = getpass(f"{side.capitalize()} Synnax password: ")
         if not password:
             parser.error(f"Empty password for {side}")
@@ -327,20 +336,27 @@ def _connection_options(
 
 
 def main() -> int:
+    settings = {
+        key: value
+        for key, value in dotenv_values(".env", interpolate=False).items()
+        if value is not None
+    }
+    settings.update(os.environ)
     parser = argparse.ArgumentParser(description=__doc__)
     for side in ("source", "destination"):
         env = f"SYNNAX_SYNC_{side.upper()}"
-        parser.add_argument(f"--{side}-host", default=os.getenv(f"{env}_HOST"))
+        parser.add_argument(f"--{side}-host", default=settings.get(f"{env}_HOST"))
         parser.add_argument(
-            f"--{side}-port", type=int, default=os.getenv(f"{env}_PORT", "9090")
+            f"--{side}-port", type=int, default=settings.get(f"{env}_PORT", "9090")
         )
         parser.add_argument(
-            f"--{side}-username", default=os.getenv(f"{env}_USERNAME", "synnax")
+            f"--{side}-username", default=settings.get(f"{env}_USERNAME", "synnax")
         )
         parser.add_argument(
             f"--{side}-secure",
             action=argparse.BooleanOptionalAction,
-            default=os.getenv(f"{env}_SECURE", "").lower() in {"1", "true", "yes"},
+            default=(settings.get(f"{env}_SECURE") or "").lower()
+            in {"1", "true", "yes"},
             help=f"use TLS for the {side} connection",
         )
     parser.add_argument("--start", type=_parse_timestamp, help="inclusive start")
@@ -359,8 +375,12 @@ def main() -> int:
     start = args.start if args.start is not None else end - int(24 * sy.TimeSpan.HOUR)
     if start >= end:
         parser.error("--start must be before --end")
-    source_options = _connection_options(parser, args, "source")
-    destination_options = _connection_options(parser, args, "destination")
+    source_options = _connection_options(
+        parser, args, "source", settings.get("SYNNAX_SYNC_SOURCE_PASSWORD")
+    )
+    destination_options = _connection_options(
+        parser, args, "destination", settings.get("SYNNAX_SYNC_DESTINATION_PASSWORD")
+    )
     if source_options and (source_options["host"], source_options["port"]) == (
         destination_options["host"],
         destination_options["port"],

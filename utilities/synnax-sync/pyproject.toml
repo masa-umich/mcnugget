@@ -6,6 +6,7 @@ readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
     "numpy>=2,<3",
+    "python-dotenv>=1,<2",
     "synnax>=0.49,<0.50",
     "tqdm>=4.67,<5",
 ]
