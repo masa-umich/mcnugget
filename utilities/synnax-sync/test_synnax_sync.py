@@ -1,16 +1,20 @@
-"""Integration test for two local Synnax cores. See README.md for setup."""
+"""Synnax Sync tests. See README.md for local Core setup."""
 
 import os
 import subprocess
 import sys
 import unittest
-from contextlib import closing
+from contextlib import chdir, closing, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import call, patch
 from uuid import uuid4
 
 import numpy as np
 import synnax as sy
 
-from synnax_sync import _parse_timestamp, sync
+from synnax_sync import SyncResult, _parse_timestamp, main, sync
 
 
 def connect(side: str) -> sy.Synnax:
@@ -38,6 +42,67 @@ class TimestampTest(unittest.TestCase):
             _parse_timestamp("1970-01-01T01:00:00.123456789+01:00"), 123456789
         )
         self.assertEqual(_parse_timestamp("123456789"), 123456789)
+
+
+class ConfigurationTest(unittest.TestCase):
+    def test_cli_overrides_environment_and_cwd_dotenv(self):
+        with TemporaryDirectory() as directory, chdir(directory):
+            Path(".env").write_text(
+                "SYNNAX_SYNC_DESTINATION_HOST=archive\n"
+                "SYNNAX_SYNC_SOURCE_HOST=source-in-file\n"
+                "SYNNAX_SYNC_SOURCE_PORT=19091\n"
+                "SYNNAX_SYNC_SOURCE_PASSWORD=\x27file ${PASSWORD}\x27\n"
+                "SYNNAX_SYNC_SOURCE_SECURE=true\n"
+                "SYNNAX_SYNC_DESTINATION_PASSWORD=destination-in-file\n",
+                encoding="utf-8-sig",
+            )
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "SYNNAX_SYNC_SOURCE_HOST": "source-in-env",
+                        "SYNNAX_SYNC_SOURCE_PORT": "19093",
+                    },
+                    clear=True,
+                ),
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "synnax-sync",
+                        "--headless",
+                        "--source-port",
+                        "19092",
+                        "--no-source-secure",
+                    ],
+                ),
+                patch("synnax_sync.sy.Synnax") as connect_cores,
+                patch("synnax_sync.sync", return_value=SyncResult()),
+                redirect_stdout(StringIO()),
+            ):
+                self.assertEqual(main(), 0)
+
+        self.assertEqual(
+            connect_cores.call_args_list,
+            [
+                call(
+                    host="source-in-env",
+                    port=19092,
+                    username="synnax",
+                    password="file ${PASSWORD}",
+                    secure=False,
+                    cache_channels=False,
+                ),
+                call(
+                    host="archive",
+                    port=9090,
+                    username="synnax",
+                    password="destination-in-file",
+                    secure=False,
+                    cache_channels=False,
+                ),
+            ],
+        )
 
 
 @unittest.skipUnless(
@@ -90,7 +155,7 @@ class SyncIntegrationTest(unittest.TestCase):
                     result = sync(
                         source,
                         destination,
-                        sy.TimeRange(start, int(timestamps[6])),
+                        sy.TimeRange(int(timestamps[3]), int(timestamps[9])),
                         [temp.name],
                         chunk_size=3,
                     )

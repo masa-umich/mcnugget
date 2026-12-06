@@ -25,11 +25,11 @@ now, and the start defaults to 24 hours before the end. Pass `--channel NAME`
 once per channel to select a subset. A selected data channel brings its index
 with it.
 
-Both endpoints default to port `9090` and username `synnax`. The command prompts
-in a terminal for any password you haven't configured. When
-running interactively, omit the source host to use the saved Synnax login.
-Use the `--source-secure` or `--destination-secure` flag for TLS at either
-endpoint. `uv run synnax_sync.py` runs the same CLI as a standalone uv script.
+Both endpoints default to port `9090` and username `synnax`. In a terminal,
+the command prompts for any password you haven't configured. Omit the source
+host in an interactive run to use the saved Synnax login. Use `--source-secure`
+or `--destination-secure` to enable TLS for that endpoint. You can also run
+the standalone script with `uv run synnax_sync.py` or `./synnax_sync.py` on POSIX.
 
 Re-running a time range skips samples that already match and fills in missing
 samples. An incompatible channel definition or conflicting sample stops the
@@ -49,8 +49,9 @@ uv run synnax-sync
 
 Synnax Sync reads `.env` from the current working directory automatically.
 For each setting, CLI flags take precedence over exported shell variables,
-which take precedence over `.env`. Git ignores `.env` and files such as
-`.env.local`. To supply settings from a different file, use
+which take precedence over `.env`. Fill in `SYNNAX_SYNC_SOURCE_HOST` and
+`SYNNAX_SYNC_DESTINATION_HOST` for your two Cores. Git ignores `.env` and files
+such as `.env.local`. To supply settings from a different file, use
 `uv run --env-file path/to/file synnax-sync`.
 
 ## Scheduled backup

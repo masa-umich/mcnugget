@@ -69,6 +69,7 @@ def _channel_pairs(
         selected = {name: selected[name] for name in names}
 
     source_by_key = {channel.key: channel for channel in source_channels}
+    index_names = {}
     for channel in list(selected.values()):
         if channel.is_index:
             continue
@@ -76,30 +77,31 @@ def _channel_pairs(
         if index is None or not index.is_index or not _can_copy(index):
             raise ValueError(f"Source channel {channel.name!r} has no archivable index")
         selected[index.name] = index
+        index_names[channel.name] = index.name
 
     destination_channels = destination.channels.retrieve(["*"])
     destination_counts = Counter(channel.name for channel in destination_channels)
     destination_by_name = {channel.name: channel for channel in destination_channels}
-    ordered = sorted(selected.values(), key=lambda ch: (not ch.is_index, ch.name))
+    ordered = sorted(
+        selected.values(), key=lambda channel: (not channel.is_index, channel.name)
+    )
 
     # Validate all existing metadata before creating any channels.
     for channel in ordered:
         name = channel.name
         if source_counts[name] > 1 or destination_counts[name] > 1:
             raise ValueError(f"Channel name {name!r} is ambiguous")
-        existing = destination_by_name.get(name)
-        if existing is None:
-            continue
-        index = None
-        if not channel.is_index:
-            index = destination_by_name.get(source_by_key[channel.index].name)
-        _validate_channel(channel, existing, index)
+        if existing := destination_by_name.get(name):
+            index = (
+                None if channel.is_index else destination_by_name.get(index_names[name])
+            )
+            _validate_channel(channel, existing, index)
 
     pairs = []
     for channel in ordered:
-        index = None
-        if not channel.is_index:
-            index = destination_by_name[source_by_key[channel.index].name]
+        index = (
+            None if channel.is_index else destination_by_name[index_names[channel.name]]
+        )
         existing = destination_by_name.get(channel.name)
         if existing is None:
             existing = destination.channels.create(
@@ -149,7 +151,21 @@ def _index_parts(
 
 
 def _join_timestamps(parts: list[np.ndarray]) -> np.ndarray:
+    if len(parts) == 1:
+        return parts[0]
     return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+
+def _series_timestamps(
+    client: sy.Synnax, channel: sy.Channel, series: sy.Series, chunk_size: int
+) -> np.ndarray:
+    if channel.is_index:
+        return series.to_numpy()
+    if series.time_range is None:
+        raise ValueError(f"Missing timestamps for channel {channel.name!r}")
+    return _join_timestamps(
+        _index_parts(client, channel.index, series.time_range, chunk_size)
+    )
 
 
 def _sample_view(series: sy.Series) -> np.ndarray:
@@ -158,84 +174,102 @@ def _sample_view(series: sy.Series) -> np.ndarray:
     return np.frombuffer(series.data, dtype=f"V{width}")
 
 
-def _copy_series(
-    source: sy.Synnax,
+def _missing_samples(
     destination: sy.Synnax,
-    src: sy.Channel,
-    dst: sy.Channel,
-    series: sy.Series,
+    channel: sy.Channel,
+    source_series: sy.Series,
+    timestamps: np.ndarray,
+    time_range: sy.TimeRange,
     chunk_size: int,
-) -> Iterator[tuple[int, int]]:
-    if src.is_index:
-        timestamps = series.to_numpy()
-    else:
-        timestamps = _join_timestamps(
-            _index_parts(source, src.index, series.time_range, chunk_size)
-        )
-    if len(timestamps) != len(series) or np.any(timestamps[1:] <= timestamps[:-1]):
-        raise ValueError(f"Cannot align source samples on channel {src.name!r}")
-
-    time_range = sy.TimeRange(int(timestamps[0]), int(timestamps[-1]) + 1)
-    missing = np.ones(len(series), dtype=bool)
-    samples = None
-    for existing in _iter_series(destination, dst.key, time_range, chunk_size):
-        if dst.is_index:
-            existing_timestamps = existing.to_numpy()
-        else:
-            existing_timestamps = _join_timestamps(
-                _index_parts(destination, dst.index, existing.time_range, chunk_size)
+) -> np.ndarray:
+    missing = np.ones(len(source_series), dtype=bool)
+    source_samples = _sample_view(source_series)
+    with closing(
+        _iter_series(destination, channel.key, time_range, chunk_size)
+    ) as batches:
+        for existing in batches:
+            existing_timestamps = _series_timestamps(
+                destination, channel, existing, chunk_size
             )
-        positions = np.searchsorted(timestamps, existing_timestamps)
-        if (
-            len(positions) != len(existing)
-            or np.any(positions >= len(timestamps))
-            or not np.array_equal(timestamps[positions], existing_timestamps)
-        ):
-            raise ValueError(f"Destination timestamps conflict on channel {src.name!r}")
+            positions = np.searchsorted(timestamps, existing_timestamps)
+            if (
+                len(positions) != len(existing)
+                or np.any(positions >= len(timestamps))
+                or not np.array_equal(timestamps[positions], existing_timestamps)
+            ):
+                raise ValueError(
+                    f"Destination timestamps conflict on channel {channel.name!r}"
+                )
+            if not np.array_equal(source_samples[positions], _sample_view(existing)):
+                raise ValueError(
+                    f"Destination samples conflict on channel {channel.name!r}"
+                )
+            missing[positions] = False
+    return missing
 
-        if samples is None:
-            samples = _sample_view(series)
-        if not np.array_equal(samples[positions], _sample_view(existing)):
-            raise ValueError(f"Destination samples conflict on channel {src.name!r}")
-        missing[positions] = False
 
-    if not np.any(missing):
-        return
-
-    if dst.is_index:
-        parts = [timestamps]
-    else:
-        parts = _index_parts(destination, dst.index, time_range, chunk_size)
-        if not np.array_equal(_join_timestamps(parts), timestamps):
-            raise ValueError(f"Destination index conflicts on channel {src.name!r}")
-
-    # A data-only writer cannot cross a discontinuity in the destination index.
-    # Write each missing run within a single contiguous index series.
+def _missing_runs(
+    missing: np.ndarray, index_parts: list[np.ndarray]
+) -> Iterator[tuple[int, int]]:
+    # A data-only writer must stay within a contiguous destination index series.
     offset = 0
-    for part in parts:
+    for part in index_parts:
         stop = offset + len(part)
         edges = np.flatnonzero(
             np.diff(missing[offset:stop], prepend=False, append=False)
         )
-        for left, right in edges.reshape(-1, 2):
-            left, right = int(left) + offset, int(right) + offset
-            if left == 0 and right == len(series):
-                data = series.data
-            else:
-                width = len(series.data) // len(series)
-                data = series.data[left * width : right * width]
-
-            with destination.open_writer(
-                start=int(timestamps[left]),
-                channels=[dst.key],
-                mode=WriterMode.PERSIST,
-                err_on_unauthorized=True,
-                strict=True,
-            ) as writer:
-                writer.write({dst.key: sy.Series(data, data_type=series.data_type)})
-                writer.commit()
-            yield right - left, len(data)
+        for start, end in edges.reshape(-1, 2):
+            yield offset + int(start), offset + int(end)
         offset = stop
+
+
+def _copy_series(
+    source: sy.Synnax,
+    destination: sy.Synnax,
+    source_channel: sy.Channel,
+    destination_channel: sy.Channel,
+    series: sy.Series,
+    chunk_size: int,
+) -> Iterator[tuple[int, int]]:
+    timestamps = _series_timestamps(source, source_channel, series, chunk_size)
+    if len(timestamps) != len(series) or np.any(timestamps[1:] <= timestamps[:-1]):
+        raise ValueError(
+            f"Cannot align source samples on channel {source_channel.name!r}"
+        )
+
+    time_range = sy.TimeRange(int(timestamps[0]), int(timestamps[-1]) + 1)
+    missing = _missing_samples(
+        destination, destination_channel, series, timestamps, time_range, chunk_size
+    )
+    if not np.any(missing):
+        return
+
+    if destination_channel.is_index:
+        index_parts = [timestamps]
+    else:
+        index_parts = _index_parts(
+            destination, destination_channel.index, time_range, chunk_size
+        )
+        if not np.array_equal(_join_timestamps(index_parts), timestamps):
+            raise ValueError(
+                f"Destination index conflicts on channel {destination_channel.name!r}"
+            )
+
+    sample_width = len(series.data) // len(series)
+    for start, end in _missing_runs(missing, index_parts):
+        data = series.data[start * sample_width : end * sample_width]
+        with destination.open_writer(
+            start=int(timestamps[start]),
+            channels=[destination_channel.key],
+            mode=WriterMode.PERSIST,
+            err_on_unauthorized=True,
+            strict=True,
+        ) as writer:
+            writer.write(
+                {destination_channel.key: sy.Series(data, data_type=series.data_type)}
+            )
+            writer.commit()
+        yield end - start, len(data)
 
 
 def sync(
@@ -264,11 +298,18 @@ def sync(
     if on_start is not None:
         on_start(len(pairs))
     result = SyncResult()
-    for src, dst in pairs:
-        with closing(_iter_series(source, src.key, time_range, chunk_size)) as batches:
+    for source_channel, destination_channel in pairs:
+        with closing(
+            _iter_series(source, source_channel.key, time_range, chunk_size)
+        ) as batches:
             for series in batches:
                 for samples, size in _copy_series(
-                    source, destination, src, dst, series, chunk_size
+                    source,
+                    destination,
+                    source_channel,
+                    destination_channel,
+                    series,
+                    chunk_size,
                 ):
                     result.samples_written += samples
                     result.bytes_written += size
@@ -314,7 +355,10 @@ def _connection_options(
     if not host:
         if side == "source" and not args.headless and sys.stdin.isatty():
             return {}
-        parser.error(f"--{side}-host is required")
+        parser.error(
+            f"Set --{side}-host or SYNNAX_SYNC_{side.upper()}_HOST "
+            "in the environment or a .env file in the working directory."
+        )
     if not password:
         if args.headless or not sys.stdin.isatty():
             parser.error(
@@ -335,16 +379,12 @@ def _connection_options(
     }
 
 
-def main() -> int:
-    settings = {
-        key: value
-        for key, value in dotenv_values(".env", interpolate=False).items()
-        if value is not None
-    }
-    settings.update(os.environ)
-    parser = argparse.ArgumentParser(description=__doc__)
+def _add_cli_arguments(
+    parser: argparse.ArgumentParser, settings: dict[str, str]
+) -> None:
     for side in ("source", "destination"):
         env = f"SYNNAX_SYNC_{side.upper()}"
+        secure = settings.get(f"{env}_SECURE", "").lower()
         parser.add_argument(f"--{side}-host", default=settings.get(f"{env}_HOST"))
         parser.add_argument(
             f"--{side}-port", type=int, default=settings.get(f"{env}_PORT", "9090")
@@ -355,8 +395,7 @@ def main() -> int:
         parser.add_argument(
             f"--{side}-secure",
             action=argparse.BooleanOptionalAction,
-            default=(settings.get(f"{env}_SECURE") or "").lower()
-            in {"1", "true", "yes"},
+            default=secure in {"1", "true", "yes"},
             help=f"use TLS for the {side} connection",
         )
     parser.add_argument("--start", type=_parse_timestamp, help="inclusive start")
@@ -369,26 +408,44 @@ def main() -> int:
     parser.add_argument(
         "--headless", action="store_true", help="disable prompts and the progress bar"
     )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Connection settings come from flags, the environment, then .env in the working directory.",
+    )
+    try:
+        file_settings = dotenv_values(".env", encoding="utf-8-sig", interpolate=False)
+    except (OSError, UnicodeError) as exc:
+        parser.error(f"Could not read .env: {exc}")
+    settings = {key: value for key, value in file_settings.items() if value is not None}
+    settings.update(os.environ)
+    _add_cli_arguments(parser, settings)
     args = parser.parse_args()
 
     end = args.end if args.end is not None else int(sy.TimeStamp.now())
     start = args.start if args.start is not None else end - int(24 * sy.TimeSpan.HOUR)
     if start >= end:
         parser.error("--start must be before --end")
-    source_options = _connection_options(
-        parser, args, "source", settings.get("SYNNAX_SYNC_SOURCE_PASSWORD")
-    )
-    destination_options = _connection_options(
-        parser, args, "destination", settings.get("SYNNAX_SYNC_DESTINATION_PASSWORD")
-    )
-    if source_options and (source_options["host"], source_options["port"]) == (
-        destination_options["host"],
-        destination_options["port"],
-    ):
-        parser.error("Use separate source and destination endpoints")
 
     start_clock = monotonic()
     try:
+        source_options = _connection_options(
+            parser, args, "source", settings.get("SYNNAX_SYNC_SOURCE_PASSWORD")
+        )
+        destination_options = _connection_options(
+            parser,
+            args,
+            "destination",
+            settings.get("SYNNAX_SYNC_DESTINATION_PASSWORD"),
+        )
+        if source_options and (source_options["host"], source_options["port"]) == (
+            destination_options["host"],
+            destination_options["port"],
+        ):
+            parser.error("Use separate source and destination endpoints")
+
         with ExitStack() as stack:
             source = stack.enter_context(closing(sy.Synnax(**source_options)))
             destination = stack.enter_context(closing(sy.Synnax(**destination_options)))
