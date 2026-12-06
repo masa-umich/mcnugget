@@ -1,0 +1,419 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.13"
+# dependencies = ["numpy>=2,<3", "synnax>=0.49,<0.50", "tqdm>=4.67,<5"]
+# ///
+
+"""Copy stored Synnax samples between clusters."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import ExitStack, closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from getpass import getpass
+from time import monotonic
+
+import numpy as np
+import synnax as sy
+from synnax.framer.writer import WriterMode
+from tqdm import tqdm
+
+DEFAULT_CHUNK_SIZE = 100_000
+
+
+@dataclass
+class SyncResult:
+    channels: int = 0
+    samples_written: int = 0
+    bytes_written: int = 0
+
+
+def _can_copy(channel: sy.Channel) -> bool:
+    # In Synnax 0.49 the Core's own node metrics are stored but aren't marked internal.
+    return (
+        not channel.internal
+        and not channel.virtual
+        and not channel.expression
+        and not re.fullmatch(r"sy_node_\d+_metrics_.*", channel.name)
+    )
+
+
+def _channel_pairs(
+    source: sy.Synnax, destination: sy.Synnax, names: Iterable[str] | None
+) -> list[tuple[sy.Channel, sy.Channel]]:
+    source_channels = source.channels.retrieve(["*"])
+    source_counts = Counter(channel.name for channel in source_channels)
+    selected = {
+        channel.name: channel for channel in source_channels if _can_copy(channel)
+    }
+    if names is not None:
+        names = list(dict.fromkeys(names))
+        unavailable = set(names) - selected.keys()
+        if unavailable:
+            raise ValueError(
+                f"Unknown or non-archivable source channels: {', '.join(sorted(unavailable))}"
+            )
+        selected = {name: selected[name] for name in names}
+
+    source_by_key = {channel.key: channel for channel in source_channels}
+    for channel in list(selected.values()):
+        if channel.is_index:
+            continue
+        index = source_by_key.get(channel.index)
+        if index is None or not index.is_index or not _can_copy(index):
+            raise ValueError(f"Source channel {channel.name!r} has no archivable index")
+        selected[index.name] = index
+
+    destination_channels = destination.channels.retrieve(["*"])
+    destination_counts = Counter(channel.name for channel in destination_channels)
+    destination_by_name = {channel.name: channel for channel in destination_channels}
+    ordered = sorted(selected.values(), key=lambda ch: (not ch.is_index, ch.name))
+
+    # Validate all existing metadata before creating any channels.
+    for channel in ordered:
+        name = channel.name
+        if source_counts[name] > 1 or destination_counts[name] > 1:
+            raise ValueError(f"Channel name {name!r} is ambiguous")
+        existing = destination_by_name.get(name)
+        if existing is None:
+            continue
+        index = None
+        if not channel.is_index:
+            index = destination_by_name.get(source_by_key[channel.index].name)
+        _validate_channel(channel, existing, index)
+
+    pairs = []
+    for channel in ordered:
+        index = None
+        if not channel.is_index:
+            index = destination_by_name[source_by_key[channel.index].name]
+        existing = destination_by_name.get(channel.name)
+        if existing is None:
+            existing = destination.channels.create(
+                name=channel.name,
+                data_type=channel.data_type,
+                is_index=channel.is_index,
+                index=index.key if index is not None else 0,
+                retrieve_if_name_exists=True,
+            )
+            _validate_channel(channel, existing, index)
+            destination_by_name[channel.name] = existing
+        pairs.append((channel, existing))
+    return pairs
+
+
+def _validate_channel(
+    source: sy.Channel, destination: sy.Channel, index: sy.Channel | None
+) -> None:
+    if (
+        not _can_copy(destination)
+        or source.data_type != destination.data_type
+        or source.is_index != destination.is_index
+        or (not source.is_index and (index is None or destination.index != index.key))
+    ):
+        raise ValueError(
+            f"Destination channel {source.name!r} has incompatible metadata"
+        )
+
+
+def _iter_series(
+    client: sy.Synnax, key: int, time_range: sy.TimeRange, chunk_size: int
+) -> Iterator[sy.Series]:
+    with client.open_iterator(time_range, [key], chunk_size=chunk_size) as iterator:
+        for frame in iterator:
+            for series in frame.series:
+                if len(series):
+                    yield series
+
+
+def _index_parts(
+    client: sy.Synnax, key: int, time_range: sy.TimeRange, chunk_size: int
+) -> list[np.ndarray]:
+    return [
+        series.to_numpy()
+        for series in _iter_series(client, key, time_range, chunk_size)
+    ]
+
+
+def _join_timestamps(parts: list[np.ndarray]) -> np.ndarray:
+    return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
+
+
+def _sample_view(series: sy.Series) -> np.ndarray:
+    # Compare raw samples so a retry also preserves floating-point NaN payloads.
+    width = len(series.data) // len(series)
+    return np.frombuffer(series.data, dtype=f"V{width}")
+
+
+def _copy_series(
+    source: sy.Synnax,
+    destination: sy.Synnax,
+    src: sy.Channel,
+    dst: sy.Channel,
+    series: sy.Series,
+    chunk_size: int,
+) -> Iterator[tuple[int, int]]:
+    if src.is_index:
+        timestamps = series.to_numpy()
+    else:
+        timestamps = _join_timestamps(
+            _index_parts(source, src.index, series.time_range, chunk_size)
+        )
+    if len(timestamps) != len(series) or np.any(timestamps[1:] <= timestamps[:-1]):
+        raise ValueError(f"Cannot align source samples on channel {src.name!r}")
+
+    time_range = sy.TimeRange(int(timestamps[0]), int(timestamps[-1]) + 1)
+    missing = np.ones(len(series), dtype=bool)
+    samples = None
+    for existing in _iter_series(destination, dst.key, time_range, chunk_size):
+        if dst.is_index:
+            existing_timestamps = existing.to_numpy()
+        else:
+            existing_timestamps = _join_timestamps(
+                _index_parts(destination, dst.index, existing.time_range, chunk_size)
+            )
+        positions = np.searchsorted(timestamps, existing_timestamps)
+        if (
+            len(positions) != len(existing)
+            or np.any(positions >= len(timestamps))
+            or not np.array_equal(timestamps[positions], existing_timestamps)
+        ):
+            raise ValueError(f"Destination timestamps conflict on channel {src.name!r}")
+
+        if samples is None:
+            samples = _sample_view(series)
+        if not np.array_equal(samples[positions], _sample_view(existing)):
+            raise ValueError(f"Destination samples conflict on channel {src.name!r}")
+        missing[positions] = False
+
+    if not np.any(missing):
+        return
+
+    if dst.is_index:
+        parts = [timestamps]
+    else:
+        parts = _index_parts(destination, dst.index, time_range, chunk_size)
+        if not np.array_equal(_join_timestamps(parts), timestamps):
+            raise ValueError(f"Destination index conflicts on channel {src.name!r}")
+
+    # A data-only writer cannot cross a discontinuity in the destination index.
+    # Write each missing run within a single contiguous index series.
+    offset = 0
+    for part in parts:
+        stop = offset + len(part)
+        edges = np.flatnonzero(
+            np.diff(missing[offset:stop], prepend=False, append=False)
+        )
+        for left, right in edges.reshape(-1, 2):
+            left, right = int(left) + offset, int(right) + offset
+            if left == 0 and right == len(series):
+                data = series.data
+            else:
+                width = len(series.data) // len(series)
+                data = series.data[left * width : right * width]
+
+            with destination.open_writer(
+                start=int(timestamps[left]),
+                channels=[dst.key],
+                mode=WriterMode.PERSIST,
+                err_on_unauthorized=True,
+                strict=True,
+            ) as writer:
+                writer.write({dst.key: sy.Series(data, data_type=series.data_type)})
+                writer.commit()
+            yield right - left, len(data)
+        offset = stop
+
+
+def sync(
+    source: sy.Synnax,
+    destination: sy.Synnax,
+    time_range: sy.TimeRange,
+    channels: Iterable[str] | None = None,
+    *,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    on_progress: Callable[[SyncResult], None] | None = None,
+    on_start: Callable[[int], None] | None = None,
+) -> SyncResult:
+    """Copy samples in [start, end) using already connected Synnax clients.
+
+    Channels are matched by name. Existing identical samples are skipped, and
+    conflicting samples raise an error. Each completed write can be retried safely.
+    """
+    if time_range.start >= time_range.end or chunk_size <= 0:
+        raise ValueError("Use a start before end and a positive chunk size")
+    if source is destination:
+        raise ValueError("Connect to separate source and destination clusters")
+    if isinstance(channels, str):
+        channels = [channels]
+
+    pairs = _channel_pairs(source, destination, channels)
+    if on_start is not None:
+        on_start(len(pairs))
+    result = SyncResult()
+    for src, dst in pairs:
+        with closing(_iter_series(source, src.key, time_range, chunk_size)) as batches:
+            for series in batches:
+                for samples, size in _copy_series(
+                    source, destination, src, dst, series, chunk_size
+                ):
+                    result.samples_written += samples
+                    result.bytes_written += size
+                    if on_progress is not None:
+                        on_progress(result)
+        result.channels += 1
+        if on_progress is not None:
+            on_progress(result)
+    return result
+
+
+def _parse_timestamp(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        pass
+
+    try:
+        match = re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+            r"(?:[.,](\d{1,9}))?(?:Z|[+-]\d{2}:\d{2})",
+            value,
+        )
+        if match is None:
+            raise ValueError("Expected a full timestamp with a timezone")
+        timestamp = datetime.fromisoformat(value)
+        elapsed = timestamp - datetime(1970, 1, 1, tzinfo=UTC)
+        nanoseconds = int((match[1] or "").ljust(9, "0"))
+        return (elapsed // timedelta(seconds=1)) * 10**9 + nanoseconds
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "Use epoch nanoseconds or an ISO 8601 timestamp with a timezone"
+        ) from exc
+
+
+def _connection_options(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, side: str
+) -> dict:
+    host = getattr(args, f"{side}_host")
+    if not host:
+        if side == "source" and not args.headless and sys.stdin.isatty():
+            return {}
+        parser.error(f"--{side}-host is required")
+    password_var = f"SYNNAX_SYNC_{side.upper()}_PASSWORD"
+    password = os.getenv(password_var)
+    if not password:
+        if args.headless or not sys.stdin.isatty():
+            parser.error(f"Set {password_var} for non-interactive use")
+        password = getpass(f"{side.capitalize()} Synnax password: ")
+        if not password:
+            parser.error(f"Empty password for {side}")
+
+    return {
+        "host": host,
+        "port": getattr(args, f"{side}_port"),
+        "username": getattr(args, f"{side}_username"),
+        "password": password,
+        "secure": getattr(args, f"{side}_secure"),
+        # The source may recreate a channel between backups.
+        "cache_channels": False,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    for side in ("source", "destination"):
+        env = f"SYNNAX_SYNC_{side.upper()}"
+        parser.add_argument(f"--{side}-host", default=os.getenv(f"{env}_HOST"))
+        parser.add_argument(
+            f"--{side}-port", type=int, default=os.getenv(f"{env}_PORT", "9090")
+        )
+        parser.add_argument(
+            f"--{side}-username", default=os.getenv(f"{env}_USERNAME", "synnax")
+        )
+        parser.add_argument(
+            f"--{side}-secure",
+            action=argparse.BooleanOptionalAction,
+            default=os.getenv(f"{env}_SECURE", "").lower() in {"1", "true", "yes"},
+            help=f"use TLS for the {side} connection",
+        )
+    parser.add_argument("--start", type=_parse_timestamp, help="inclusive start")
+    parser.add_argument(
+        "--end", type=_parse_timestamp, help="exclusive end (default now)"
+    )
+    parser.add_argument(
+        "--channel", action="append", help="channel to copy (repeatable, default all)"
+    )
+    parser.add_argument(
+        "--headless", action="store_true", help="disable prompts and the progress bar"
+    )
+    args = parser.parse_args()
+
+    end = args.end if args.end is not None else int(sy.TimeStamp.now())
+    start = args.start if args.start is not None else end - int(24 * sy.TimeSpan.HOUR)
+    if start >= end:
+        parser.error("--start must be before --end")
+    source_options = _connection_options(parser, args, "source")
+    destination_options = _connection_options(parser, args, "destination")
+    if source_options and (source_options["host"], source_options["port"]) == (
+        destination_options["host"],
+        destination_options["port"],
+    ):
+        parser.error("Use separate source and destination endpoints")
+
+    start_clock = monotonic()
+    try:
+        with ExitStack() as stack:
+            source = stack.enter_context(closing(sy.Synnax(**source_options)))
+            destination = stack.enter_context(closing(sy.Synnax(**destination_options)))
+            progress = stack.enter_context(
+                tqdm(unit="channel", disable=args.headless or not sys.stderr.isatty())
+            )
+
+            last_refresh = monotonic()
+
+            def update(result: SyncResult) -> None:
+                nonlocal last_refresh
+                if not progress.disable:
+                    progress.set_postfix_str(
+                        f"{result.bytes_written / 1_000_000:,.1f} MB written",
+                        refresh=False,
+                    )
+                    if result.channels > progress.n:
+                        progress.update(result.channels - progress.n)
+                    elif monotonic() - last_refresh >= 1:
+                        progress.refresh()
+                        last_refresh = monotonic()
+
+            result = sync(
+                source,
+                destination,
+                sy.TimeRange(start, end),
+                args.channel,
+                on_start=lambda total: progress.reset(total=total),
+                on_progress=update,
+            )
+    except KeyboardInterrupt:
+        print(
+            "Sync interrupted. Re-run the same time range to resume.", file=sys.stderr
+        )
+        return 130
+    except Exception as exc:  # noqa: BLE001 - Synnax also returns plain Exception.
+        print(f"Sync failed: {exc}", file=sys.stderr)
+        return 1
+
+    print(
+        f"Checked {result.channels} channels and wrote {result.samples_written:,} "
+        f"samples ({result.bytes_written:,} bytes) in {monotonic() - start_clock:.1f} s."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
