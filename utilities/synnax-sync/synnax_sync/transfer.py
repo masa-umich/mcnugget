@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 
@@ -131,7 +131,7 @@ def _validate_channel(
 
 def _iter_series(
     client: sy.Synnax, key: int, time_range: sy.TimeRange, chunk_size: int
-) -> Iterator[sy.Series]:
+) -> Generator[sy.Series]:
     with client.open_iterator(time_range, [key], chunk_size=chunk_size) as iterator:
         for frame in iterator:
             for series in frame.series:
