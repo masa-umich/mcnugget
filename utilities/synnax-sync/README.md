@@ -36,9 +36,25 @@ samples. An incompatible channel definition or conflicting sample stops the
 backup with an error. Earlier writes remain available. Configure the destination
 as a historical archive and resolve any conflicts before retrying the time range.
 
+## Configure both Cores with a `.env` file
+
+Copy `.env.example` to `.env` and edit the settings for each Core. Set each
+`SECURE` value to `true` if that Core uses TLS. The template uses loopback
+addresses and separate ports for local testing.
+
+```sh
+cp .env.example .env
+uv run --env-file .env synnax-sync
+```
+
+Git ignores `.env` and files such as `.env.local`. To load a different file,
+pass its path to `--env-file`. CLI connection flags override values loaded
+from the file.
+
 ## Scheduled backup
 
-Set these environment variables in the service configuration.
+Set these environment variables in the service configuration or in your
+`.env` file.
 
 | Suffix | Purpose |
 | --- | --- |
@@ -54,6 +70,12 @@ directory.
 
 ```sh
 uv run --locked synnax-sync --headless
+```
+
+To load the service settings from a file, use:
+
+```sh
+uv run --locked --env-file .env synnax-sync --headless
 ```
 
 Headless runs require both hosts and passwords and finish with a summary.

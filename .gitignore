@@ -6,4 +6,8 @@
 **/dist/
 **/venv/
 **/synnax-logs/
+**/.agents
+**/.aws
+**/.codex
+**/.ruff_cache
 *xlsx*
