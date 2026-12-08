@@ -61,4 +61,8 @@ just unit
 just test
 just test docker
 just test --interactive
+just test-mixed
 ```
+
+See the [test instructions](tests/README.md) for Windows and mixed-version
+license setup.

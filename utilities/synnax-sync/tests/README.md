@@ -14,6 +14,14 @@ just cores-up
 just cores-down
 ```
 
+`just test-mixed` starts the mixed-version pair, runs the check, and removes
+the containers even if the check fails. On Windows, run it from PowerShell
+using Windows installations of `just` and `uv`. Podman can use its WSL-backed
+machine while the check runs in Windows Python.
+
+To keep the pair running for license activation or inspection, use the
+individual commands and run `just cores-down` when finished.
+
 ```text
 just cores-up-mixed
 just mixed-check

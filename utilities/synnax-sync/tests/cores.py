@@ -129,7 +129,9 @@ def test_environment(source_port: int, destination_port: int) -> dict[str, str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["start", "start-mixed", "stop", "test"])
+    parser.add_argument(
+        "action", choices=["start", "start-mixed", "stop", "test", "test-mixed"]
+    )
     parser.add_argument("engine")
     parser.add_argument("-i", "--interactive", action="store_true")
     args = parser.parse_args()
@@ -148,13 +150,22 @@ def main() -> int:
         _stop(engine, result.stdout.split())
         return 0
 
-    version = CURRENT_VERSION if args.action == "start-mixed" else SOURCE_VERSION
+    version = (
+        CURRENT_VERSION
+        if args.action in {"start-mixed", "test-mixed"}
+        else SOURCE_VERSION
+    )
     names = _start(engine, version)
     if args.action in {"start", "start-mixed"}:
         print(f"Source on port {SOURCE_PORT}, destination on port {DESTINATION_PORT}")
         return 0
 
     try:
+        if args.action == "test-mixed":
+            return subprocess.run(
+                [sys.executable, "-m", "tests.mixed_core"], check=False
+            ).returncode
+
         if args.interactive:
             print(
                 f"Synnax Console: source 127.0.0.1:{SOURCE_PORT}, "
