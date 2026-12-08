@@ -16,16 +16,13 @@ import synnax as sy
 
 from synnax_sync import SyncResult, sync
 from synnax_sync.cli import _parse_timestamp, main
+from tests import CORE_HOST, core_options
 
 
 def connect(side: str) -> sy.Synnax:
-    return sy.Synnax(
-        host="127.0.0.1",
-        port=int(os.environ[f"SYNNAX_SYNC_{side}_PORT"]),
-        username="synnax",
-        password=os.environ[f"SYNNAX_SYNC_{side}_PASSWORD"],
-        cache_channels=False,
-    )
+    options = core_options(int(os.environ[f"SYNNAX_SYNC_{side}_PORT"]))
+    options["password"] = os.environ[f"SYNNAX_SYNC_{side}_PASSWORD"]
+    return sy.Synnax(**options, cache_channels=False)
 
 
 def simulate_temperature() -> list[float]:
@@ -54,6 +51,8 @@ class ConfigurationTest(unittest.TestCase):
                 "SYNNAX_SYNC_SOURCE_PORT=19091\n"
                 "SYNNAX_SYNC_SOURCE_PASSWORD=\x27file ${PASSWORD}\x27\n"
                 "SYNNAX_SYNC_SOURCE_SECURE=true\n"
+                "SYNNAX_SYNC_SOURCE_VERSION=0.49\n"
+                "SYNNAX_SYNC_DESTINATION_VERSION=0.49\n"
                 "SYNNAX_SYNC_DESTINATION_PASSWORD=destination-in-file\n",
                 encoding="utf-8-sig",
             )
@@ -78,10 +77,12 @@ class ConfigurationTest(unittest.TestCase):
                     ],
                 ),
                 patch("synnax_sync.cli.sy.Synnax") as connect_cores,
+                patch("synnax_sync.cli.open_reader") as open_reader,
                 patch("synnax_sync.cli.sync", return_value=SyncResult()),
                 redirect_stdout(StringIO()),
             ):
                 self.assertEqual(main(), 0)
+                open_reader.assert_not_called()
 
         self.assertEqual(
             connect_cores.call_args_list,
@@ -115,6 +116,19 @@ class ConfigurationTest(unittest.TestCase):
     "Set local Synnax ports and passwords to run the integration test",
 )
 class SyncIntegrationTest(unittest.TestCase):
+    def _run_cli(self, command: list[str], env: dict[str, str]) -> str:
+        result = subprocess.run(
+            [sys.executable, "-m", "synnax_sync", "--headless", *command],
+            check=False,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
     def test_simulated_sequence_and_headless_sync(self):
         prefix = f"sync_test_{uuid4().hex[:8]}"
         with (
@@ -169,14 +183,10 @@ class SyncIntegrationTest(unittest.TestCase):
 
             env = {
                 **os.environ,
-                "SYNNAX_SYNC_SOURCE_HOST": "127.0.0.1",
-                "SYNNAX_SYNC_DESTINATION_HOST": "127.0.0.1",
+                "SYNNAX_SYNC_SOURCE_HOST": CORE_HOST,
+                "SYNNAX_SYNC_DESTINATION_HOST": CORE_HOST,
             }
             command = [
-                sys.executable,
-                "-m",
-                "synnax_sync",
-                "--headless",
                 "--start",
                 str(int(time_range.start)),
                 "--end",
@@ -187,27 +197,14 @@ class SyncIntegrationTest(unittest.TestCase):
                 status.name,
             ]
 
-            def run_cli(*extra: str) -> str:
-                result = subprocess.run(
-                    [*command, *extra],
-                    check=False,
-                    env=env,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return result.stdout
-
-            preview = run_cli("--dry-run")
+            preview = self._run_cli([*command, "--dry-run"], env)
             self.assertIn(f"reuse  {temp.name}", preview)
             self.assertIn(f"create {status.name}", preview)
             self.assertIn("No samples read or written", preview)
             self.assertEqual(destination.channels.retrieve([status.name]), [])
 
             for expected in (17, 0):
-                self.assertIn(f"wrote {expected} samples", run_cli())
+                self.assertIn(f"wrote {expected} samples", self._run_cli(command, env))
 
             # Discover stored channels without a filter and leave existing samples intact.
             self.assertEqual(sync(source, destination, time_range).samples_written, 0)
@@ -247,35 +244,18 @@ class SyncIntegrationTest(unittest.TestCase):
             )
             with TemporaryDirectory() as state_dir:
                 scheduled_command = [
-                    sys.executable,
-                    "-m",
-                    "synnax_sync",
-                    "--headless",
                     "--channel",
                     temp.name,
                     "--state-dir",
                     state_dir,
                 ]
 
-                def run_scheduled() -> str:
-                    result = subprocess.run(
-                        scheduled_command,
-                        check=False,
-                        env=env,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=30,
-                    )
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    return result.stdout
-
-                self.assertIn("wrote 0 samples", run_scheduled())
+                self.assertIn("wrote 0 samples", self._run_cli(scheduled_command, env))
                 (checkpoint,) = Path(state_dir).glob("*.checkpoint")
                 checkpoint.write_text(
                     str(older - int(sy.TimeSpan.HOUR)), encoding="ascii"
                 )
-                self.assertIn("wrote 2 samples", run_scheduled())
+                self.assertIn("wrote 2 samples", self._run_cli(scheduled_command, env))
                 self.assertGreater(int(checkpoint.read_text(encoding="ascii")), older)
                 self.assertEqual(
                     list(destination.read(sy.TimeRange(older, older + 1), temp.name)),

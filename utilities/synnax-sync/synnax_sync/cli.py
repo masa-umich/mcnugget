@@ -1,8 +1,10 @@
 """Copy stored Synnax samples between clusters."""
 
 import argparse
+import json
 import os
 import re
+import subprocess
 import sys
 from contextlib import ExitStack, closing
 from datetime import datetime, timedelta
@@ -12,17 +14,26 @@ from time import monotonic
 
 import synnax as sy
 from dotenv import dotenv_values
-from filelock import FileLock, Timeout
+from filelock import Timeout
 from tqdm import tqdm
 
+from .remote_reader import open_reader
 from .schedule import (
     DEFAULT_LOOKBACK,
     DEFAULT_STATE_DIR,
     EPOCH,
     NANOSECONDS_PER_SECOND,
-    _save_checkpoint,
-    _scheduled_start,
-    _state_path,
+    scheduled_window,
+)
+from .sdk import (
+    INSTALLED_SDK,
+    SDK_RELEASES,
+    CoreReader,
+    Reader,
+    connect,
+    core_sdk,
+    sdk_entrypoint,
+    sdk_environment,
 )
 from .transfer import SyncResult, _plan_channels, sync
 
@@ -52,8 +63,8 @@ def _parse_timestamp(value: str) -> int:
 
 
 def _preview(
-    source: sy.Synnax,
-    destination: sy.Synnax,
+    source: Reader,
+    destination: Reader,
     time_range: sy.TimeRange,
     channels: list[str] | None,
 ) -> None:
@@ -96,8 +107,6 @@ def _connection_options(
         "username": getattr(args, f"{side}_username"),
         "password": password,
         "secure": getattr(args, f"{side}_secure"),
-        # The source may recreate a channel between backups.
-        "cache_channels": False,
     }
 
 
@@ -108,6 +117,12 @@ def _add_cli_arguments(
         env = f"SYNNAX_SYNC_{side.upper()}"
         secure = settings.get(f"{env}_SECURE", "").lower()
         parser.add_argument(f"--{side}-host", default=settings.get(f"{env}_HOST"))
+        parser.add_argument(
+            f"--{side}-version",
+            choices=SDK_RELEASES,
+            default=settings.get(f"{env}_VERSION"),
+            help=f"override automatic API version detection for the {side}",
+        )
         parser.add_argument(
             f"--{side}-port", type=int, default=settings.get(f"{env}_PORT", "9090")
         )
@@ -162,7 +177,6 @@ def main() -> int:
     if start >= end:
         parser.error("--start must be before --end")
 
-    start_clock = monotonic()
     try:
         source_options = _connection_options(
             parser, args, "source", settings.get("SYNNAX_SYNC_SOURCE_PASSWORD")
@@ -179,57 +193,104 @@ def main() -> int:
         ):
             parser.error("Use separate source and destination endpoints")
 
-        with ExitStack() as stack:
-            checkpoint = None
-            if args.headless and args.start is None and args.end is None:
-                checkpoint = _state_path(
-                    args.state_dir, source_options, destination_options, args.channel
-                )
-                if not args.dry_run:
-                    checkpoint.parent.mkdir(parents=True, exist_ok=True)
-                    route_lock = _state_path(
-                        args.state_dir, source_options, destination_options, None
-                    ).with_suffix(".lock")
-                    stack.enter_context(FileLock(route_lock, timeout=0))
-                    end = int(sy.TimeStamp.now())
-                start = _scheduled_start(checkpoint, end)
+        source_sdk = core_sdk(source_options, args.source_version)
+        destination_sdk = core_sdk(destination_options, args.destination_version)
+        job = dict(
+            source_options=source_options,
+            destination_options=destination_options,
+            source_sdk=source_sdk,
+            destination_sdk=destination_sdk,
+            start=start,
+            end=end,
+            scheduled=args.headless and args.start is None and args.end is None,
+            headless=args.headless,
+            dry_run=args.dry_run,
+            channels=args.channel,
+            state_dir=str(args.state_dir),
+        )
+        if destination_sdk != INSTALLED_SDK:
+            return subprocess.run(
+                sdk_entrypoint(
+                    destination_sdk,
+                    "synnax_sync.cli:_run_job_from_stdin",
+                    dependencies=("filelock>=3,<4", "python-dotenv>=1,<2", "tqdm>=4.67,<5"),
+                ),
+                env=sdk_environment(),
+                input=json.dumps(job),
+                text=True,
+                check=False,
+            ).returncode
+        return _run_job(**job)
+    except KeyboardInterrupt:
+        print("Sync interrupted. Re-run the same time range to resume.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # Synnax can also return plain Exception.
+        print(f"Sync failed: {exc}", file=sys.stderr)
+        return 1
 
-            source = stack.enter_context(closing(sy.Synnax(**source_options)))
-            destination = stack.enter_context(closing(sy.Synnax(**destination_options)))
+
+def _run_job_from_stdin() -> int:
+    return _run_job(**json.load(sys.stdin))
+
+
+def _run_job(
+    *,
+    source_options: dict,
+    destination_options: dict,
+    source_sdk: str,
+    destination_sdk: str,
+    start: int,
+    end: int,
+    scheduled: bool,
+    headless: bool,
+    dry_run: bool,
+    channels: list[str] | None,
+    state_dir: str,
+) -> int:
+    start_clock = monotonic()
+    try:
+        if INSTALLED_SDK != destination_sdk:
+            raise RuntimeError(f"Expected Synnax SDK {destination_sdk}, got {INSTALLED_SDK}")
+        with ExitStack() as stack:
+            if scheduled:
+                start, end = stack.enter_context(
+                    scheduled_window(
+                        Path(state_dir), source_options, destination_options, channels,
+                        end, dry_run=dry_run,
+                    )
+                )
+
+            if source_sdk == destination_sdk:
+                source = CoreReader(stack.enter_context(closing(connect(source_options))))
+            else:
+                source = stack.enter_context(open_reader(source_sdk, source_options))
+            destination = stack.enter_context(closing(connect(destination_options)))
             time_range = sy.TimeRange(start, end)
-            if args.dry_run:
-                _preview(source, destination, time_range, args.channel)
+            if dry_run:
+                _preview(source, CoreReader(destination), time_range, channels)
                 return 0
 
             progress = stack.enter_context(
-                tqdm(unit="channel", disable=args.headless or not sys.stderr.isatty())
+                tqdm(
+                    unit="channel", miniters=0, mininterval=0.5,
+                    disable=headless or not sys.stderr.isatty(),
+                )
             )
 
-            last_refresh = monotonic()
-
             def update(result: SyncResult) -> None:
-                nonlocal last_refresh
-                if not progress.disable:
-                    progress.set_postfix_str(
-                        f"{result.bytes_written / 1_000_000:,.1f} MB written",
-                        refresh=False,
-                    )
-                    if result.channels > progress.n:
-                        progress.update(result.channels - progress.n)
-                    elif monotonic() - last_refresh >= 1:
-                        progress.refresh()
-                        last_refresh = monotonic()
+                progress.set_postfix_str(
+                    f"{result.bytes_written / 1_000_000:,.1f} MB written", refresh=False
+                )
+                progress.update(result.channels - progress.n)
 
             result = sync(
                 source,
                 destination,
                 time_range,
-                args.channel,
+                channels,
                 on_start=lambda total: progress.reset(total=total),
                 on_progress=update,
             )
-            if checkpoint is not None:
-                _save_checkpoint(checkpoint, end)
     except KeyboardInterrupt:
         print(
             "Sync interrupted. Re-run the same time range to resume.", file=sys.stderr

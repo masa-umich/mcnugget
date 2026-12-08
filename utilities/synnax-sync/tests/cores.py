@@ -11,25 +11,27 @@ from time import monotonic, sleep
 
 from dotenv import dotenv_values
 
+from tests import (
+    CORE_HOST, CORE_PASSWORD, CORE_PORT, CORE_USER, DESTINATION_PORT, SOURCE_PORT,
+    test_environment,
+)
 from tests.console_demo import run_console_demo
 
-SOURCE_PORT = 19091
-DESTINATION_PORT = 19092
 SOURCE_VERSION = "0.49.8"
 CURRENT_VERSION = "0.62.0"
 LABEL = "org.masa.synnax-sync.tests=true"
 SOURCE_CONTAINER = "masa-synnax-sync-test-source"
 DESTINATION_CONTAINER = "masa-synnax-sync-test-destination"
-CURRENT_CORE_MAC = "02:5a:00:00:00:62"
 ROOT_ENV = Path(__file__).resolve().parents[3] / ".env"
 LICENSE_VAR = "SYNNAX_LICENSE_KEY"
+MAC_VAR = "SYNNAX_TEST_DESTINATION_MAC"
 
 
 def _wait_for_port(port: int) -> None:
     deadline = monotonic() + 45
     while monotonic() < deadline:
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
+            with socket.create_connection((CORE_HOST, port), timeout=1):
                 return
         except OSError:
             sleep(0.25)
@@ -41,18 +43,21 @@ def _stop(engine: str, names: list[str]) -> None:
         subprocess.run([engine, "stop", *names], check=True)
 
 
-def _container_environment(engine: str, version: str) -> dict[str, str]:
+def _destination_settings() -> tuple[str | None, str | None]:
+    file = dotenv_values(ROOT_ENV, encoding="utf-8-sig", interpolate=False)
+    return (
+        os.environ.get(LICENSE_VAR, file.get(LICENSE_VAR)),
+        os.environ.get(MAC_VAR, file.get(MAC_VAR)),
+    )
+
+
+def _container_environment(engine: str, license_key: str | None) -> dict[str, str]:
     env = dict(os.environ)
-    if version != CURRENT_VERSION:
+    if not license_key:
         env.pop(LICENSE_VAR, None)
         return env
-    if LICENSE_VAR not in env:
-        license_key = dotenv_values(
-            ROOT_ENV, encoding="utf-8-sig", interpolate=False
-        ).get(LICENSE_VAR)
-        if license_key:
-            env[LICENSE_VAR] = license_key
-    if LICENSE_VAR in env and os.name != "nt" and engine.lower().endswith(".exe"):
+    env[LICENSE_VAR] = license_key
+    if os.name != "nt" and engine.lower().endswith(".exe"):
         # WSL forwards explicitly listed variables to Windows Docker/Podman.
         forwarded = env.get("WSLENV", "").split(":") if env.get("WSLENV") else []
         if not any(entry.split("/")[0] == LICENSE_VAR for entry in forwarded):
@@ -61,13 +66,17 @@ def _container_environment(engine: str, version: str) -> dict[str, str]:
 
 
 def _start(engine: str, destination_version: str) -> list[str]:
+    license_key, mac = (
+        _destination_settings() if destination_version == CURRENT_VERSION else (None, None)
+    )
     running = []
     try:
         for name, port, version in (
             (SOURCE_CONTAINER, SOURCE_PORT, SOURCE_VERSION),
             (DESTINATION_CONTAINER, DESTINATION_PORT, destination_version),
         ):
-            env = _container_environment(engine, version)
+            current = version == CURRENT_VERSION
+            env = _container_environment(engine, license_key if current else None)
             options = [
                 "--detach",
                 "--rm",
@@ -78,22 +87,20 @@ def _start(engine: str, destination_version: str) -> list[str]:
                 "--platform",
                 "linux/amd64",
                 "--publish",
-                f"127.0.0.1:{port}:9090",
+                f"{CORE_HOST}:{port}:{CORE_PORT}",
             ]
-            if version == CURRENT_VERSION:
+            if current and mac:
                 # Rootless Podman defaults to networking that cannot set a fixed MAC.
-                options.extend(
-                    ["--network", "bridge", "--mac-address", CURRENT_CORE_MAC]
-                )
-                if env.get(LICENSE_VAR):
-                    options.extend(["--env", LICENSE_VAR])
+                options.extend(["--network", "bridge", "--mac-address", mac])
+            if current and license_key:
+                options.extend(["--env", LICENSE_VAR])
             subprocess.run(
                 [
                     engine,
                     "run",
                     *options,
                     f"docker.io/synnaxlabs/synnax:{version}",
-                    "--listen=0.0.0.0:9090",
+                    f"--listen=0.0.0.0:{CORE_PORT}",
                     "--insecure",
                     "--no-driver",
                     "--mem",
@@ -109,22 +116,6 @@ def _start(engine: str, destination_version: str) -> list[str]:
         _stop(engine, running)
         raise
     return running
-
-
-def test_environment(source_port: int, destination_port: int) -> dict[str, str]:
-    env = dict(os.environ)
-    for side, port in (("SOURCE", source_port), ("DESTINATION", destination_port)):
-        prefix = f"SYNNAX_SYNC_{side}_"
-        env.update(
-            {
-                f"{prefix}HOST": "127.0.0.1",
-                f"{prefix}PORT": str(port),
-                f"{prefix}USERNAME": "synnax",
-                f"{prefix}PASSWORD": "seldon",
-                f"{prefix}SECURE": "false",
-            }
-        )
-    return env
 
 
 def main() -> int:
@@ -168,9 +159,9 @@ def main() -> int:
 
         if args.interactive:
             print(
-                f"Synnax Console: source 127.0.0.1:{SOURCE_PORT}, "
-                f"destination 127.0.0.1:{DESTINATION_PORT}\n"
-                "Username synnax, password seldon, TLS off."
+                f"Synnax Console: source {CORE_HOST}:{SOURCE_PORT}, "
+                f"destination {CORE_HOST}:{DESTINATION_PORT}\n"
+                f"Username {CORE_USER}, password {CORE_PASSWORD}, TLS off."
             )
             run_console_demo(SOURCE_PORT, DESTINATION_PORT)
         result = subprocess.run(

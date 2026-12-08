@@ -5,19 +5,19 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from tests.cores import (
-    CURRENT_CORE_MAC,
     CURRENT_VERSION,
     LICENSE_VAR,
-    SOURCE_VERSION,
-    _container_environment,
+    MAC_VAR,
+    _destination_settings,
     _start,
 )
 
 
 class LicenseConfigurationTest(unittest.TestCase):
     def test_mixed_destination_uses_bridge_networking_for_fixed_mac(self):
+        mac = "02:00:00:00:00:01"
         with (
-            patch("tests.cores._container_environment", return_value={}),
+            patch("tests.cores._destination_settings", return_value=("test key", mac)),
             patch("tests.cores._wait_for_port"),
             patch("tests.cores.subprocess.run") as run,
         ):
@@ -28,30 +28,27 @@ class LicenseConfigurationTest(unittest.TestCase):
         network = destination_cmd.index("--network")
         self.assertEqual(
             destination_cmd[network : network + 4],
-            ["--network", "bridge", "--mac-address", CURRENT_CORE_MAC],
+            ["--network", "bridge", "--mac-address", mac],
         )
+        self.assertNotIn(LICENSE_VAR, run.call_args_list[0].kwargs["env"])
+        self.assertEqual(run.call_args_list[1].kwargs["env"][LICENSE_VAR], "test key")
 
     def test_only_latest_core_gets_license_and_shell_overrides_file(self):
         with TemporaryDirectory() as directory:
             root_env = Path(directory) / ".env"
             key = "test key ${literal}"
             root_env.write_text(
-                f"{LICENSE_VAR}='{key}'\nSYNNAX_SYNC_UNRELATED=test\n",
+                f"{LICENSE_VAR}='{key}'\n{MAC_VAR}=file-mac\nSYNNAX_SYNC_UNRELATED=test\n",
                 encoding="utf-8-sig",
             )
             with (
                 patch("tests.cores.ROOT_ENV", root_env),
                 patch.dict(os.environ, {}, clear=True),
             ):
-                env = _container_environment("podman", CURRENT_VERSION)
-                self.assertEqual(env, {LICENSE_VAR: key})
+                self.assertEqual(_destination_settings(), (key, "file-mac"))
                 self.assertNotIn(LICENSE_VAR, os.environ)
 
-                os.environ[LICENSE_VAR] = "shell test key"
+                os.environ.update({LICENSE_VAR: "shell test key", MAC_VAR: "shell-mac"})
                 self.assertEqual(
-                    _container_environment("docker", CURRENT_VERSION)[LICENSE_VAR],
-                    "shell test key",
-                )
-                self.assertNotIn(
-                    LICENSE_VAR, _container_environment("docker", SOURCE_VERSION)
+                    _destination_settings(), ("shell test key", "shell-mac"),
                 )

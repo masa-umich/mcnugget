@@ -24,7 +24,7 @@ cores-down engine="podman":
 test engine="podman" interactive="":
     uv run --locked python -m tests.cores test "{{engine}}" {{interactive}}
 
-# Check a running 0.49 source and 0.62 destination with both SDK versions.
+# Check a running 0.49 source and 0.62 destination.
 mixed-check:
     uv run --locked python -m tests.mixed_core
 

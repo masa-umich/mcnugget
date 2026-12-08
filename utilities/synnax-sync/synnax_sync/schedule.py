@@ -4,17 +4,44 @@ import hashlib
 import json
 import sys
 from calendar import monthrange
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import synnax as sy
+from filelock import FileLock
 
 MAX_SCHEDULED_LOOKBACK_MONTHS = 3
 DEFAULT_LOOKBACK = 24 * sy.TimeSpan.HOUR
 DEFAULT_STATE_DIR = Path(".synnax-sync-state")
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 NANOSECONDS_PER_SECOND = 1_000_000_000
+
+
+@contextmanager
+def scheduled_window(
+    directory: Path,
+    source: dict,
+    destination: dict,
+    channels: list[str] | None,
+    end: int,
+    *,
+    dry_run: bool,
+) -> Iterator[tuple[int, int]]:
+    checkpoint = _state_path(directory, source, destination, channels)
+    if dry_run:
+        yield _scheduled_start(checkpoint, end), end
+        return
+
+    checkpoint.parent.mkdir(parents=True, exist_ok=True)
+    # Serialize all channel selections that write to this route.
+    route_lock = _state_path(directory, source, destination, None).with_suffix(".lock")
+    with FileLock(route_lock, timeout=0):
+        end = int(sy.TimeStamp.now())
+        yield _scheduled_start(checkpoint, end), end
+        _save_checkpoint(checkpoint, end)
 
 
 def _state_path(
@@ -45,14 +72,20 @@ def _lookback_limit(end: int) -> int:
     ) * NANOSECONDS_PER_SECOND + nanoseconds
 
 
-def _scheduled_start(state_path: Path, end: int) -> int:
-    default_start = end - int(DEFAULT_LOOKBACK)
+def _read_checkpoint(state_path: Path) -> int | None:
     try:
-        previous_end = int(state_path.read_text(encoding="ascii"))
+        return int(state_path.read_text(encoding="ascii"))
     except FileNotFoundError:
-        return default_start
+        return None
     except ValueError as exc:
         raise ValueError(f"Invalid backup checkpoint in {state_path}") from exc
+
+
+def _scheduled_start(state_path: Path, end: int) -> int:
+    default_start = end - int(DEFAULT_LOOKBACK)
+    previous_end = _read_checkpoint(state_path)
+    if previous_end is None:
+        return default_start
     limit = _lookback_limit(end)
     if previous_end < limit:
         print(
@@ -64,10 +97,7 @@ def _scheduled_start(state_path: Path, end: int) -> int:
 
 
 def _save_checkpoint(state_path: Path, end: int) -> None:
-    try:
-        previous_end = int(state_path.read_text(encoding="ascii"))
-    except FileNotFoundError:
-        previous_end = None
+    previous_end = _read_checkpoint(state_path)
     if previous_end is not None and previous_end >= end:
         return
 

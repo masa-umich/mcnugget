@@ -3,20 +3,32 @@
 ## Run a backup
 
 From this directory, copy `.env.example` to `.env` and set both Cores' hosts,
-ports, and credentials. Use Synnax 0.49.x and [uv](https://docs.astral.sh/uv/).
+ports, and credentials. Install [uv](https://docs.astral.sh/uv/) and use Synnax
+0.49.x or 0.62.x.
 
 ```text
 uv run --locked synnax-sync --dry-run
 uv run --locked synnax-sync
 uv run --locked synnax-sync --start 2026-12-05T13:00:00Z --end 2026-12-05T14:00:00Z --channel temperature
 uv run --locked synnax-sync --help
-uv run --script synnax-sync.py --help
 ```
 
 Flags override exported environment variables, which override `.env` in the
 working directory. Without a time range, a manual run backs up the past 24 hours.
 Repeat `--channel` to select multiple channels. Start is inclusive and end is
 exclusive.
+
+The CLI detects each Core's API version. If the destination needs a different
+SDK from the one installed, uv launches the transfer in an isolated Python
+environment with the matching SDK. When the Cores use different API versions,
+the source runs in a read-only subprocess while the transfer handles writes
+and checkpoints. The additional environments may need package downloads on
+their first run.
+
+Use `--source-version` or `--destination-version` with `0.49` or `0.62` when
+automatic detection is unavailable. The corresponding environment variables
+are `SYNNAX_SYNC_SOURCE_VERSION` and `SYNNAX_SYNC_DESTINATION_VERSION`.
+The CLI treats the legacy Core response for a missing version endpoint as 0.49.
 
 ## Run on a schedule
 
@@ -26,7 +38,7 @@ directory on every run.
 ```text
 uv run --locked synnax-sync --headless --dry-run
 uv run --locked synnax-sync --headless
-uv run --locked synnax-sync --headless --state-dir ./.synnax-sync-state/ebox
+uv run --locked synnax-sync --headless --state-dir ./.synnax-sync-state/archive
 ```
 
 The first scheduled run looks back 24 hours. Later runs catch up from the last

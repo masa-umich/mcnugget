@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Callable, Generator, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import closing
 from dataclasses import dataclass
 
 import numpy as np
 import synnax as sy
 from synnax.framer.writer import WriterMode
+
+from .sdk import INSTALLED_SDK, ChannelInfo, CoreReader, Reader
+
+Channel = sy.Channel | ChannelInfo
 
 DEFAULT_CHUNK_SIZE = 100_000
 
@@ -24,12 +28,12 @@ class SyncResult:
 
 @dataclass(frozen=True)
 class PlannedChannel:
-    source: sy.Channel
-    destination: sy.Channel | None
+    source: Channel
+    destination: Channel | None
     index_name: str | None
 
 
-def _can_copy(channel: sy.Channel) -> bool:
+def _can_copy(channel: Channel) -> bool:
     # In Synnax 0.49 the Core's own node metrics are stored but aren't marked internal.
     return (
         not channel.internal
@@ -40,9 +44,9 @@ def _can_copy(channel: sy.Channel) -> bool:
 
 
 def _plan_channels(
-    source: sy.Synnax, destination: sy.Synnax, names: Iterable[str] | None
+    source: Reader, destination: Reader, names: Iterable[str] | None
 ) -> list[PlannedChannel]:
-    source_channels = source.channels.retrieve(["*"])
+    source_channels = source.list_channels()
     source_counts = Counter(channel.name for channel in source_channels)
     selected = {
         channel.name: channel for channel in source_channels if _can_copy(channel)
@@ -69,7 +73,7 @@ def _plan_channels(
         selected[index.name] = index
         index_names[channel.name] = index.name
 
-    destination_channels = destination.channels.retrieve(["*"])
+    destination_channels = destination.list_channels()
     destination_counts = Counter(channel.name for channel in destination_channels)
     destination_by_name = {channel.name: channel for channel in destination_channels}
     ordered = sorted(
@@ -79,6 +83,8 @@ def _plan_channels(
     plan = []
     for channel in ordered:
         name = channel.name
+        if INSTALLED_SDK == "0.49" and channel.data_type in {"string", "json", "bytes"}:
+            raise ValueError(f"Synnax 0.49 cannot store variable-length channel {name!r}")
         if source_counts[name] > 1 or destination_counts[name] > 1:
             raise ValueError(f"Channel name {name!r} is ambiguous")
         index_name = index_names.get(name)
@@ -94,7 +100,7 @@ def _plan_channels(
 
 def _prepare_channels(
     destination: sy.Synnax, plan: list[PlannedChannel]
-) -> list[tuple[sy.Channel, sy.Channel]]:
+) -> list[tuple[Channel, Channel]]:
     prepared = {}
     pairs = []
     for entry in plan:
@@ -116,7 +122,7 @@ def _prepare_channels(
 
 
 def _validate_channel(
-    source: sy.Channel, destination: sy.Channel, index: sy.Channel | None
+    source: Channel, destination: Channel, index: Channel | None
 ) -> None:
     if (
         not _can_copy(destination)
@@ -129,23 +135,11 @@ def _validate_channel(
         )
 
 
-def _iter_series(
-    client: sy.Synnax, key: int, time_range: sy.TimeRange, chunk_size: int
-) -> Generator[sy.Series]:
-    with client.open_iterator(time_range, [key], chunk_size=chunk_size) as iterator:
-        for frame in iterator:
-            for series in frame.series:
-                if len(series):
-                    yield series
-
-
 def _index_parts(
-    client: sy.Synnax, key: int, time_range: sy.TimeRange, chunk_size: int
+    reader: Reader, key: int, time_range: sy.TimeRange, chunk_size: int
 ) -> list[np.ndarray]:
-    return [
-        series.to_numpy()
-        for series in _iter_series(client, key, time_range, chunk_size)
-    ]
+    with closing(reader.iter_series(key, time_range, chunk_size)) as series:
+        return [part.to_numpy() for part in series]
 
 
 def _join_timestamps(parts: list[np.ndarray]) -> np.ndarray:
@@ -155,26 +149,28 @@ def _join_timestamps(parts: list[np.ndarray]) -> np.ndarray:
 
 
 def _series_timestamps(
-    client: sy.Synnax, channel: sy.Channel, series: sy.Series, chunk_size: int
+    reader: Reader, channel: Channel, series: sy.Series, chunk_size: int
 ) -> np.ndarray:
     if channel.is_index:
         return series.to_numpy()
     if series.time_range is None:
         raise ValueError(f"Missing timestamps for channel {channel.name!r}")
     return _join_timestamps(
-        _index_parts(client, channel.index, series.time_range, chunk_size)
+        _index_parts(reader, channel.index, series.time_range, chunk_size)
     )
 
 
 def _sample_view(series: sy.Series) -> np.ndarray:
     # Compare raw samples so a retry also preserves floating-point NaN payloads.
+    if series.data_type.is_variable:
+        return np.fromiter(series, dtype=object, count=len(series))
     width = len(series.data) // len(series)
     return np.frombuffer(series.data, dtype=f"V{width}")
 
 
 def _missing_samples(
-    destination: sy.Synnax,
-    channel: sy.Channel,
+    destination: Reader,
+    channel: Channel,
     source_series: sy.Series,
     timestamps: np.ndarray,
     time_range: sy.TimeRange,
@@ -183,7 +179,7 @@ def _missing_samples(
     missing = np.ones(len(source_series), dtype=bool)
     source_samples = _sample_view(source_series)
     with closing(
-        _iter_series(destination, channel.key, time_range, chunk_size)
+        destination.iter_series(channel.key, time_range, chunk_size)
     ) as batches:
         for existing in batches:
             existing_timestamps = _series_timestamps(
@@ -222,10 +218,10 @@ def _missing_runs(
 
 
 def _copy_series(
-    source: sy.Synnax,
-    destination: sy.Synnax,
-    source_channel: sy.Channel,
-    destination_channel: sy.Channel,
+    source: Reader,
+    destination: CoreReader,
+    source_channel: Channel,
+    destination_channel: Channel,
     series: sy.Series,
     chunk_size: int,
     writer_mode: WriterMode,
@@ -254,10 +250,15 @@ def _copy_series(
                 f"Destination index conflicts on channel {destination_channel.name!r}"
             )
 
-    sample_width = len(series.data) // len(series)
+    variable = series.data_type.is_variable
+    if not variable:
+        sample_width = len(series.data) // len(series)
     for start, end in _missing_runs(missing, index_parts):
-        data = series.data[start * sample_width : end * sample_width]
-        with destination.open_writer(
+        if variable:
+            data = series[start:end].data
+        else:
+            data = series.data[start * sample_width : end * sample_width]
+        with destination.client.open_writer(
             start=int(timestamps[start]),
             channels=[destination_channel.key],
             mode=writer_mode,
@@ -272,7 +273,7 @@ def _copy_series(
 
 
 def sync(
-    source: sy.Synnax,
+    source: sy.Synnax | Reader,
     destination: sy.Synnax,
     time_range: sy.TimeRange,
     channels: Iterable[str] | None = None,
@@ -290,9 +291,11 @@ def sync(
     """
     if time_range.start >= time_range.end or chunk_size <= 0:
         raise ValueError("Use a start before end and a positive chunk size")
-    if source is destination:
+    source_reader = CoreReader(source) if isinstance(source, sy.Synnax) else source
+    if isinstance(source_reader, CoreReader) and source_reader.client is destination:
         raise ValueError("Connect to separate source and destination clusters")
-    plan = _plan_channels(source, destination, channels)
+    destination_reader = CoreReader(destination)
+    plan = _plan_channels(source_reader, destination_reader, channels)
     pairs = _prepare_channels(destination, plan)
     writer_mode = WriterMode.PERSIST_STREAM if stream_writes else WriterMode.PERSIST
     if on_start is not None:
@@ -300,12 +303,12 @@ def sync(
     result = SyncResult()
     for source_channel, destination_channel in pairs:
         with closing(
-            _iter_series(source, source_channel.key, time_range, chunk_size)
+            source_reader.iter_series(source_channel.key, time_range, chunk_size)
         ) as batches:
             for series in batches:
                 for samples, size in _copy_series(
-                    source,
-                    destination,
+                    source_reader,
+                    destination_reader,
                     source_channel,
                     destination_channel,
                     series,

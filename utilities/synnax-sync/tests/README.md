@@ -40,13 +40,25 @@ terminal. After the tests, press Enter or Ctrl+C to stop the Cores.
 - [uv](https://docs.astral.sh/uv/) and Python 3.13 or newer.
 - Just 1.46 or later. Install with `uv tool install rust-just`.
 - [Podman](https://podman.io/) or [Docker](https://www.docker.com/), with its engine running and support for Linux AMD64 containers.
-- The mixed check needs a [signed Synnax license](https://docs.synnaxlabs.com/reference/enterprise/license). Ask your organization's Synnax Portal admin for access. Run `just cores-up-mixed`, open the destination in Console, and follow **Activate on the portal**. Download the key for the destination container, which uses MAC `02:5a:00:00:00:62`.
-- Put `SYNNAX_LICENSE_KEY='your-signed-key'` in the Git-ignored `mcnugget/.env`,
-  then restart the mixed pair. An exported `SYNNAX_LICENSE_KEY` takes precedence.
+
+## Mixed-version license
+
+The mixed check needs a [signed Synnax license](https://docs.synnaxlabs.com/reference/enterprise/license).
+Put `SYNNAX_LICENSE_KEY='your-signed-key'` in the Git-ignored `.env` at the
+repository root. For a machine-bound license, set
+`SYNNAX_TEST_DESTINATION_MAC='your-licensed-mac'` in the same file. Shell
+variables take precedence. The container engine assigns a MAC when the setting
+is absent, which works with a floating license.
+
+To obtain a machine-bound key, choose a locally administered unicast MAC and
+set `SYNNAX_TEST_DESTINATION_MAC` before starting the pair. Run
+`just cores-up-mixed`, connect Console to `127.0.0.1:19092`, and select
+**Activate on the portal**. Download the issued key, save it, and restart the
+pair to load it.
 
 ## What runs
 
-`just test` starts and removes two disposable 0.49.8 Cores. The mixed check
-attempts a transfer from 0.49.8 to 0.62.0 and checks the destination with the
-0.62 SDK in a separate uv environment. If direct sync fails, it tries handing
-the samples to the 0.62 SDK to write. Test ports are `19091` and `19092` on loopback.
+`just test` starts and removes two disposable 0.49.8 Cores. The mixed check runs
+the normal CLI against a 0.49.8 source and a 0.62.0 destination. It verifies the
+copied timestamps and values with the 0.62 SDK and checks that repeating the
+transfer writes zero samples. Test ports are `19091` and `19092` on loopback.

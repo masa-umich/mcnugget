@@ -7,6 +7,7 @@ import numpy as np
 import synnax as sy
 
 from synnax_sync import SyncResult, sync
+from tests import core_options
 
 CHANNEL_NAME = "sync_demo_temperature"
 INDEX_NAME = "sync_demo_time"
@@ -16,19 +17,8 @@ SAMPLE_INTERVAL = 250 * sy.TimeSpan.MILLISECOND
 
 def run_console_demo(source_port: int, destination_port: int) -> None:
     with (
-        closing(
-            sy.Synnax(
-                host="127.0.0.1", port=source_port, username="synnax", password="seldon"
-            )
-        ) as source,
-        closing(
-            sy.Synnax(
-                host="127.0.0.1",
-                port=destination_port,
-                username="synnax",
-                password="seldon",
-            )
-        ) as destination,
+        closing(sy.Synnax(**core_options(source_port))) as source,
+        closing(sy.Synnax(**core_options(destination_port))) as destination,
     ):
         for core in (source, destination):
             index = core.channels.create(name=INDEX_NAME, is_index=True)

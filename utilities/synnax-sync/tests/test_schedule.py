@@ -56,9 +56,11 @@ class ScheduleTest(unittest.TestCase):
             "SYNNAX_SYNC_SOURCE_HOST": source["host"],
             "SYNNAX_SYNC_SOURCE_PORT": str(source["port"]),
             "SYNNAX_SYNC_SOURCE_PASSWORD": "source-test-password",
+            "SYNNAX_SYNC_SOURCE_VERSION": "0.49",
             "SYNNAX_SYNC_DESTINATION_HOST": destination["host"],
             "SYNNAX_SYNC_DESTINATION_PORT": str(destination["port"]),
             "SYNNAX_SYNC_DESTINATION_PASSWORD": "destination-test-password",
+            "SYNNAX_SYNC_DESTINATION_VERSION": "0.49",
         }
         args = ["synnax-sync", "--headless", "--channel", "temperature"]
         with (

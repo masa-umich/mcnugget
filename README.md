@@ -187,7 +187,9 @@ Add the signed key to the Git-ignored `.env` at the root of this repository (`mc
 SYNNAX_LICENSE_KEY='your-signed-key'
 ```
 
-The key must be issued for the Synnax 0.62 test destination's MAC address, `02:5a:00:00:00:62`. A `SYNNAX_LICENSE_KEY` set in the shell takes precedence. Restart the test containers after changing the key.
+For a machine-bound key, also set `SYNNAX_TEST_DESTINATION_MAC` to the MAC address
+used when issuing the key. Shell settings take precedence over the file. See the
+[mixed-version license setup](utilities/synnax-sync/tests/README.md#mixed-version-license).
 </details>
 
 <details>
