@@ -179,6 +179,18 @@ You should be able to set that as the host in your Synnax scripts to be able to 
 </details>
 
 <details>
+    <summary>I want to run a Synnax test inside of a container, where should I put my license key?</summary>
+
+Add the signed key to the Git-ignored `.env` at the root of this repository (`mcnugget/.env`).
+
+```dotenv
+SYNNAX_LICENSE_KEY='your-signed-key'
+```
+
+The key must be issued for the Synnax 0.62 test destination's MAC address, `02:5a:00:00:00:62`. A `SYNNAX_LICENSE_KEY` set in the shell takes precedence. Restart the test containers after changing the key.
+</details>
+
+<details>
     <summary>My simulation needs more channels than the free version of Synnax, where do I find out license/key?</summary>
 
 If you are a MASA lead, our Synnax key is in our shared passwords Google doc. 

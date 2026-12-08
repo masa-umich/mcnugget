@@ -62,5 +62,3 @@ just test
 just test docker
 just test --interactive
 ```
-
-See the [test commands and requirements](tests/README.md) for the mixed-version check.
