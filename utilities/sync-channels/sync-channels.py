@@ -9,14 +9,20 @@
 
 # This is a slightly hacky script I am making to copy and merge synnax channel data
 
+import argparse
 import re
 from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from graphlib import TopologicalSorter
 
 import numpy as np
 import synnax as sy
 
 
 NODE_METRICS = re.compile(r"sy_node_\d+_metrics(?:_|$)")
+# Legacy source index name -> destination index name.
+INDEX_ALIASES = {"gse_ai_time": "gse_sensor_time"}
 CHUNK_SIZE = 500_000
 WRITE_ERRORS = (sy.ValidationError, sy.ContiguityError, sy.NotFoundError)
 
@@ -32,6 +38,16 @@ def synnax_login(port: int, user: str, password: str) -> sy.Synnax:
     except Exception as e:
         raise Exception(f"Could not connect to Synnax at localhost:{port}, are you sure you're connected?")
     return client
+
+
+@dataclass
+class SampleCounts:
+    copied: int = 0
+    missed: int = 0
+
+    def write(self, target, start, series):
+        target.write(start, series)
+        self.copied += len(series)
 
 
 def positions(series):
@@ -58,11 +74,11 @@ def read_range(cluster, channel, tr):
             return sy.MultiSeries([part for frame in it for _, part in frame.items()])
 
 
-def write_runs(target, series, stamps, slots):
+def write_runs(target, series, stamps, slots, counts):
     """Negative slots are already present or unavailable. Split at every gap."""
     def retry(lo, hi):
         try:
-            target.write(int(stamps[lo]), series[lo:hi])
+            counts.write(target, int(stamps[lo]), series[lo:hi])
             return 0
         except WRITE_ERRORS as exc:
             message = str(exc).lower()
@@ -85,7 +101,7 @@ def write_runs(target, series, stamps, slots):
     return sum(retry(int(lo), int(hi)) for lo, hi in zip(starts, ends))
 
 
-def recover_series(target, series, source_index, dest_index, *, src, dest):
+def recover_series(target, series, source_index, dest_index, *, src, dest, counts):
     """Match samples by timestamp, using alignments only within each cluster."""
     tr = series.time_range
     if source_index is None:
@@ -129,7 +145,7 @@ def recover_series(target, series, source_index, dest_index, *, src, dest):
     boundaries = np.cumsum([len(part) for part in index.series[:-1]])
     slots = offsets + np.searchsorted(boundaries, offsets, side="right")
     slots[~valid] = -1
-    return missed + write_runs(target, series, stamps, slots)
+    return missed + write_runs(target, series, stamps, slots, counts)
 
 
 def coverage(dest, target, bounds=sy.TimeRange.MAX):
@@ -164,12 +180,12 @@ def missing_ranges(starts, ends, bounds=sy.TimeRange.MAX):
             yield sy.TimeRange(start, end)
 
 
-def sync_index_part(target, series, existing, *, dest):
+def sync_index_part(target, series, existing, *, dest, counts):
     """Return missed samples and whether data needs exact timestamp matching."""
     stamps = series.to_numpy()
     if not existing:
         try:
-            target.write(int(stamps[0]), series)
+            counts.write(target, int(stamps[0]), series)
             return 0, False
         except WRITE_ERRORS:
             pass  # Check for partial writes before retrying.
@@ -182,7 +198,7 @@ def sync_index_part(target, series, existing, *, dest):
     # Break at existing destination timestamps, including ones absent at source.
     slots = np.arange(len(stamps)) + offsets
     slots[present] = -1
-    return write_runs(target, series, stamps, slots), extra
+    return write_runs(target, series, stamps, slots, counts), extra
 
 
 def source_parts(src, ch, starts, ends, bounds):
@@ -200,7 +216,7 @@ def source_parts(src, ch, starts, ends, bounds):
                     yield series, overlap
 
 
-def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
+def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> dict[str, SampleCounts]:
     # Virtual channels have no stored samples to copy.
     channels = [
         ch for ch in src.channels.retrieve()
@@ -208,16 +224,32 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
     ]
     # Resolve each source index locally, then match it by name on the destination.
     indexes = {ch.key: ch for ch in channels if ch.is_index}
-    existing = {ch.name: ch for ch in dest.channels.retrieve()}
-    targets = {}
     channels.sort(key=lambda ch: not ch.is_index)
-
+    sources_by_dest_name = {}
     for ch in channels:
+        name = INDEX_ALIASES.get(ch.name, ch.name) if ch.is_index else ch.name
+        if name in sources_by_dest_name:
+            raise ValueError(
+                f"Source channels {sources_by_dest_name[name].name!r} and {ch.name!r} "
+                f"both map to {name!r}. Check INDEX_ALIASES and source names."
+            )
+        sources_by_dest_name[name] = ch
+
+    existing = {}
+    dest_names = {}
+    for ch in dest.channels.retrieve():
+        if ch.name in sources_by_dest_name and ch.name in existing:
+            raise ValueError(f"Multiple destination channels named {ch.name!r}")
+        existing[ch.name] = ch
+        dest_names[ch.key] = ch.name
+    targets = {}
+
+    for name, ch in sources_by_dest_name.items():
         index = 0
         if not ch.is_index and ch.index:
             index = targets[indexes[ch.index].name].key
-        target = existing.get(ch.name) or dest.channels.create(
-            name=ch.name,
+        target = existing.get(name) or dest.channels.create(
+            name=name,
             data_type=ch.data_type,
             is_index=ch.is_index,
             index=index,
@@ -229,23 +261,32 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
             or target.is_index != ch.is_index
             or (not ch.is_index and target.index != index)
         ):
-            raise ValueError(f"Incompatible destination channel: {ch.name}")
+            raise ValueError(
+                f"Incompatible destination channel {name!r} for source {ch.name!r}. "
+                f"Expected type={ch.data_type}, is_index={ch.is_index}, "
+                f"index={dest_names.get(index)}, virtual=False. "
+                f"Found type={target.data_type}, is_index={target.is_index}, "
+                f"index={dest_names.get(target.index)}, virtual={target.virtual}."
+            )
+        dest_names[target.key] = target.name
         targets[ch.name] = target
 
     # Index coverage must be established before using time ranges to skip data.
-    missed = 0
+    results = {}
     incomplete = set()
     mixed = set()
     index_bounds = {}
     for ch in channels:
-        print(f" > Copying {ch.name}...")
         target = targets[ch.name]
+        counts = results[ch.name] = SampleCounts()
+        mapping = f" -> {target.name}" if target.name != ch.name else ""
+        print(f" > Copying {ch.name}{mapping}...")
         source_index = indexes.get(ch.index)
         dest_index = targets[source_index.name] if source_index else None
         starts, ends = [], []
         bounds = sy.TimeRange.MAX
         if (
-            not ch.is_index and source_index and ch.name in existing
+            not ch.is_index and source_index and target.name in existing
             and ch.index not in incomplete
         ):
             bounds = index_bounds.get(ch.index, sy.TimeRange.MAX)
@@ -258,7 +299,7 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
                     first = index_bounds.get(ch.key, series.time_range).start
                     index_bounds[ch.key] = sy.TimeRange(first, series.time_range.end)
                     lost, extra = sync_index_part(
-                        target, series, ch.name in existing, dest=dest
+                        target, series, target.name in existing, dest=dest, counts=counts
                     )
                     if extra:
                         mixed.add(ch.key)
@@ -268,12 +309,12 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
                         and ch.index not in mixed and ch.index not in incomplete
                     ):
                         try:
-                            target.write(start, series)
+                            counts.write(target, start, series)
                             continue
                         except WRITE_ERRORS as exc:
                             print(f" ! Retrying {ch.name} at {start} in segments: {exc}")
                     lost = recover_series(
-                        target, series, source_index, dest_index, src=src, dest=dest
+                        target, series, source_index, dest_index, src=src, dest=dest, counts=counts
                     )
             except WRITE_ERRORS as exc:
                 print(f" ! Could not recover {ch.name} at {start}: {exc}")
@@ -282,17 +323,115 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> int:
                 if ch.is_index:
                     incomplete.add(ch.key)
                 print(f" ! {ch.name}: could not copy {lost} of {len(series)} samples at {start}")
-                missed += lost
-    return missed
+                counts.missed += lost
+    return results
+
+
+def range_identity(rng, parent):
+    return rng.name, int(rng.time_range.start), int(rng.time_range.end), parent
+
+
+def sync_ranges(src: sy.Synnax, dest: sy.Synnax):
+    ranges = {r.key: r for r in src.ranges.retrieve()}
+    if not ranges:
+        print(" > No source ranges.")
+        return
+
+    # A range name can be reused. Match each destination range at most once.
+    existing = defaultdict(list)
+    for r in dest.ranges.retrieve():
+        existing[range_identity(r, r.parent)].append(r)
+    labels = {label.key: label for label in src.labels.retrieve()}
+    dest_labels = {label.name: label for label in dest.labels.retrieve()}
+    parents = {}
+    created = reused = failed = conflicts = fields_copied = 0
+    order = TopologicalSorter({
+        r.key: [r.parent] if r.parent in ranges else [] for r in ranges.values()
+    })
+    for key in order.static_order():
+        r = ranges[key]
+        if r.parent is not None and r.parent not in parents:
+            print(f" ! Missing parent for range {r.name!r}, skipping it.")
+            failed += 1
+            continue
+        parent = parents.get(r.parent)
+        try:
+            matches = existing[range_identity(r, parent)]
+            if matches:
+                target = matches.pop()
+                reused += 1
+            else:
+                target = dest.ranges.create(
+                    name=r.name, time_range=r.time_range, parent=parent, color=r.color
+                )
+                created += 1
+            parents[key] = target.key
+
+            metadata = r.meta_data.get([])
+            if metadata:
+                stored = target.meta_data.get([])
+                additions = {k: v for k, v in metadata.items() if k not in stored}
+                if additions:
+                    target.meta_data.set(additions)
+                    fields_copied += len(additions)
+                for k in metadata.keys() & stored.keys():
+                    if metadata[k] != stored[k]:
+                        conflicts += 1
+                        print(f" ! Range {r.name!r} kept destination metadata for {k!r}")
+
+            if target.color is None and r.color is not None:
+                dest.ranges.set_color(target.key, r.color)
+            missing_labels = set()
+            for label_key in r.labels:
+                label = labels[label_key]
+                if label.name not in dest_labels:
+                    dest_labels[label.name] = dest.labels.create(
+                        name=label.name, color=label.color
+                    )
+                dest_key = dest_labels[label.name].key
+                if dest_key not in target.labels:
+                    missing_labels.add(dest_key)
+            if missing_labels:
+                target.add_label(*missing_labels)
+        except (sy.Error, KeyError) as exc:
+            failed += 1
+            print(f" ! Could not fully sync range {r.name!r} ({r.key}): {exc}")
+    print(
+        f" > Ranges: {created:,} created, {reused:,} reused, {failed:,} incomplete. "
+        f"Metadata: {fields_copied:,} fields copied, {conflicts:,} conflicts."
+    )
+
+
+def print_summary(results):
+    print(" > Samples by source channel (including indexes)")
+    for name, counts in results.items():
+        print(f"   {name}: {counts.copied:,} copied, {counts.missed:,} missed")
+    copied = sum(c.copied for c in results.values())
+    missed = sum(c.missed for c in results.values())
+    print(f" > Total samples copied: {copied:,}. {missed:,} samples could not be copied.")
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Sync Synnax channels and ranges.")
+    parser.add_argument(
+        "--ranges-only",
+        action="store_true",
+        help="Copy ranges and their metadata without reading or writing channels.",
+    )
+    args = parser.parse_args()
+
     print(" > Logging in...")
     src_cluster = synnax_login(8080, "synnax", "seldon")
     dest_cluster = synnax_login(9090, "root", "[REDACTED]")
     print(" > Logged in successfully!")
-    missed = sync_channels(src_cluster, dest_cluster)
-    print(f" > Sync complete. {missed} samples could not be copied.")
+    results = None if args.ranges_only else sync_channels(src_cluster, dest_cluster)
+    try:
+        print(" > Copying ranges and metadata...")
+        sync_ranges(src_cluster, dest_cluster)
+    finally:
+        if results is not None:
+            print_summary(results)
+
 
 if __name__ == "__main__":
     main()
