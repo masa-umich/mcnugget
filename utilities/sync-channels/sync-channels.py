@@ -27,10 +27,10 @@ CHUNK_SIZE = 500_000
 WRITE_ERRORS = (sy.ValidationError, sy.ContiguityError, sy.NotFoundError)
 
 
-def synnax_login(port: int, user: str, password: str) -> sy.Synnax:
+def synnax_login(host:str, port: int, user: str, password: str) -> sy.Synnax:
     try:
         client = sy.Synnax(
-            host="localhost", # always local host for now
+            host=host, # always local host for now
             port=port,
             username=user,
             password=password,
@@ -421,8 +421,8 @@ def main():
     args = parser.parse_args()
 
     print(" > Logging in...")
-    src_cluster = synnax_login(8080, "synnax", "seldon")
-    dest_cluster = synnax_login(9090, "root", "[REDACTED]")
+    src_cluster = synnax_login("localhost", 9090, "synnax", "seldon")
+    dest_cluster = synnax_login("masamirror.ddns.net", 9090, "root", "[REDACTED]")
     print(" > Logged in successfully!")
     results = None if args.ranges_only else sync_channels(src_cluster, dest_cluster)
     try:
