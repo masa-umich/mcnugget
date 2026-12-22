@@ -38,19 +38,6 @@ def parse_args() -> argparse.Namespace: #gotten from old torch.py
     )
     return parser.parse_args()
 
-#Autosequence layout:
-#as of 10/4
-#T-X1 - Energize spark plug
-#T-X2 - Open Torch Ox MPV
-#T-X3 - Open Torch Fuel MPV
-#T-X4 - De-energize spark plug
-#T-X5 - Begin ignition detection
-#T-X6 - End ignition detection
-#T-X7 - Open Spectre Ox MPV
-#T-X8 - Open Spectre Fuel MPV
-#T-0 - Engine ignition
-#T+X9 - Close Torch MPVs and open Torch Post-MPV Vents
-
 def evaluate_ignition(readings: list[float], vote_threshold: float, lower: float, upper: float) -> tuple[bool, float | None]:
     # this should votes the torch PT readings and checks them against the ignition bounds
     voted: float | None = sensor_vote_values(readings, vote_threshold)
