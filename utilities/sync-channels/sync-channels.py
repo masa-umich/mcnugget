@@ -216,12 +216,32 @@ def source_parts(src, ch, starts, ends, bounds):
                     yield series, overlap
 
 
-def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> dict[str, SampleCounts]:
+def source_channels(src: sy.Synnax) -> list[sy.Channel]:
     # Virtual channels have no stored samples to copy.
-    channels = [
+    return [
         ch for ch in src.channels.retrieve()
         if not ch.virtual and not NODE_METRICS.match(ch.name)
     ]
+
+
+def recent_window(
+    src: sy.Synnax, channels: list[sy.Channel], span: sy.TimeSpan
+) -> sy.TimeRange:
+    indexes = [ch.key for ch in channels if ch.is_index]
+    if not indexes:
+        raise SystemExit("No source indexes to determine the latest recording.")
+    latest = src.read_latest(indexes, n=1)
+    last = max((int(s[-1]) for _, s in latest.items() if len(s)), default=None)
+    if last is None:
+        raise SystemExit("No recorded source samples to determine the sync window.")
+    # Synnax excludes the end of a time range. Include the newest sample.
+    end = last + 1
+    return sy.TimeRange(max(0, end - int(span)), end)
+
+
+def sync_channels(
+    src: sy.Synnax, dest: sy.Synnax, channels: list[sy.Channel], window: sy.TimeRange
+) -> dict[str, SampleCounts]:
     # Resolve each source index locally, then match it by name on the destination.
     indexes = {ch.key: ch for ch in channels if ch.is_index}
     channels.sort(key=lambda ch: not ch.is_index)
@@ -284,12 +304,12 @@ def sync_channels(src: sy.Synnax, dest: sy.Synnax) -> dict[str, SampleCounts]:
         source_index = indexes.get(ch.index)
         dest_index = targets[source_index.name] if source_index else None
         starts, ends = [], []
-        bounds = sy.TimeRange.MAX
+        bounds = window
         if (
             not ch.is_index and source_index and target.name in existing
             and ch.index not in incomplete
         ):
-            bounds = index_bounds.get(ch.index, sy.TimeRange.MAX)
+            bounds = index_bounds.get(ch.index, window).clamp(window)
             starts, ends = coverage(dest, target, bounds)
 
         for series, overlap in source_parts(src, ch, starts, ends, bounds):
@@ -331,10 +351,21 @@ def range_identity(rng, parent):
     return rng.name, int(rng.time_range.start), int(rng.time_range.end), parent
 
 
-def sync_ranges(src: sy.Synnax, dest: sy.Synnax):
+def sync_ranges(src: sy.Synnax, dest: sy.Synnax, window: sy.TimeRange):
     ranges = {r.key: r for r in src.ranges.retrieve()}
+    if window != sy.TimeRange.MAX:
+        # Keep original range boundaries and the ancestors of overlapping ranges.
+        selected = {}
+        for r in ranges.values():
+            if not r.time_range.overlaps_with(window):
+                continue
+            current = r
+            while current is not None and current.key not in selected:
+                selected[current.key] = current
+                current = ranges.get(current.parent)
+        ranges = selected
     if not ranges:
-        print(" > No source ranges.")
+        print(" > No matching source ranges.")
         return
 
     # A range name can be reused. Match each destination range at most once.
@@ -411,23 +442,60 @@ def print_summary(results):
     print(f" > Total samples copied: {copied:,}. {missed:,} samples could not be copied.")
 
 
+def parse_timespan(value: str) -> sy.TimeSpan:
+    match = re.fullmatch(r"([0-9]+)([a-z]+)", value)
+    if not match or match[2] not in sy.TimeSpan.UNITS:
+        raise argparse.ArgumentTypeError("expected a timespan such as 1d, 6h or 30m")
+    try:
+        span = int(match[1]) * sy.TimeSpan.UNITS[match[2]]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("timespan is too large") from exc
+    if span == 0:
+        raise argparse.ArgumentTypeError("timespan must be positive")
+    return span
+
+
 def main():
-    parser = argparse.ArgumentParser(description="Sync Synnax channels and ranges.")
+    parser = argparse.ArgumentParser(
+        description="Sync Synnax channels and ranges.",
+        usage="%(prog)s [-h] [--ranges-only] (timespan | --all)",
+        allow_abbrev=False,
+    )
     parser.add_argument(
         "--ranges-only",
         action="store_true",
-        help="Copy ranges and their metadata without reading or writing channels.",
+        help="Only copy ranges and metadata. A timespan still reads source timestamps.",
+    )
+    scope = parser.add_mutually_exclusive_group(required=True)
+    scope.add_argument(
+        "timespan",
+        nargs="?",
+        type=parse_timespan,
+        help="Look back from the latest source sample. Use a positive integer "
+        "with d, h, m, s, ms, us or ns (e.g. 1d). Includes overlapping ranges.",
+    )
+    scope.add_argument(
+        "--all",
+        action="store_true",
+        help="Copy all channels and ranges for all time.",
     )
     args = parser.parse_args()
 
     print(" > Logging in...")
     src_cluster = synnax_login("localhost", 9090, "synnax", "seldon")
+    channels = [] if args.all and args.ranges_only else source_channels(src_cluster)
+    window = sy.TimeRange.MAX
+    if not args.all:
+        window = recent_window(src_cluster, channels, args.timespan)
+        print(f" > Sync window: {window}")
     dest_cluster = synnax_login("masamirror.ddns.net", 9090, "root", "[REDACTED]")
     print(" > Logged in successfully!")
-    results = None if args.ranges_only else sync_channels(src_cluster, dest_cluster)
+    results = None
+    if not args.ranges_only:
+        results = sync_channels(src_cluster, dest_cluster, channels, window)
     try:
         print(" > Copying ranges and metadata...")
-        sync_ranges(src_cluster, dest_cluster)
+        sync_ranges(src_cluster, dest_cluster, window)
     finally:
         if results is not None:
             print_summary(results)
