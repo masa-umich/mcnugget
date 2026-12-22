@@ -1,16 +1,16 @@
 variables:
   countdown_duration: 10 #time from 'Enter' to T-0
-  spark_on_time: -3.237 #X1 - Energize spark plug
-  ox_mpv_time: -2.95 #X2 - Open Torch Ox MPV
-  fuel_mpv_time: -3.187 #X3 - Open Torch Fuel MPV 
+  spark_on_time: -3.013 #X1 - Energize spark plug
+  ox_mpv_time: -2.963 #X2 - Open Torch Ox MPV
+  fuel_mpv_time: -2.95 #X3 - Open Torch Fuel MPV 
   spark_off_time: -2.46 #X4 - De-energize spark plug
-  ignition_detection_start: -2.45 #X5 - Begin ignition detection 
+  ignition_detection_start: -2.45 #X5 - Begin ignition detection
   ignition_detection_end: -0.21 #X6 - Stop ignition detection 
   spectre_ox_mpv_time: -0.2 #X7 - Open Spectre Ox MPV
   spectre_fuel_mpv_time: -0.1 #X8 - Open Spectre Fuel MPV
   torch_off_time: 0.05 #X9 - Close Torch MPVs and open Torch Post-MPV Vents
   vent_open_time: 0.1
-  burn_duration: 3 #max torch burn, measured from fuel mpv
+  burn_duration: 3 #max torch burn, measured from second MPV
   ignition_lower_threshold: 165 # psig, SOP 3.112
   ignition_upper_threshold: 242 # psig, SOP 3.112
   vote_threshold: 20 
@@ -30,8 +30,8 @@ channel_mappings:
       Torch_PT1: 15
       Torch_PT2: 16
       Torch_PT3: 17
-      Ox_Pre_Injector_PT: 3
-      Fuel_Pre_Injector_PT: 8
+      Ox_Pre_Injector_PT: 4
+      Fuel_Pre_Injector_PT: 18
 #    tcs:
 #      Ox_Pre_Injector_TC: 2
 #      Fuel_Pre_Injector_TC: 1
