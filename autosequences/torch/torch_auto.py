@@ -80,13 +80,22 @@ def countdown(phase: Phase) -> None:
     enable_ignition_detection_aborts: bool = config.get_var("enable_ignition_detection_aborts")
     overpressure_threshold: float = config.get_var("overpressure_abort_threshold")
     enable_overpressure_aborts: bool = config.get_var("enable_overpressure_aborts")
+    
     torch_pts: list[str] = [
         config.get_pt("torch_pt1"),
         config.get_pt("torch_pt2"),
         config.get_pt("torch_pt3"),
     ]
 
-    order: list[float] = [spark_on_time, min(fuel_mpv_time, ox_mpv_time), max(fuel_mpv_time, ox_mpv_time), spark_off_time, ignition_detection_start, ignition_detection_end]
+    order: list[float] = [
+        spark_on_time,
+        min(fuel_mpv_time, ox_mpv_time),
+        max(fuel_mpv_time, ox_mpv_time),
+        spark_off_time,
+        ignition_detection_start,
+        ignition_detection_end,
+    ]
+
     if order != sorted(order) or not (ignition_detection_end < 0 <= torch_off_time):
         phase.log("Timeline out of order, quitting", color="red")
         return
@@ -104,8 +113,15 @@ def countdown(phase: Phase) -> None:
     else:
         phase.log("Simultaneous Fuel and Ox", color="blue")
     
-    #setting todo of what to turn on + time before T-0
-    events: list[tuple[float, str, str, str]] = [(spark_on_time, "Spark plug ON", igniter_ch, "open")]
+    # setting todo of what to turn on + time before T-0
+    events: list[tuple[float, str, str, str]] = [
+        (spark_on_time, "Spark plug ON", igniter_ch, "open"),
+        (torch_off_time, "Torch Ox MPV", ox_mpv_ch, "close"),
+        (torch_off_time, "Torch Fuel MPV", fuel_mpv_ch, "close"),
+        (vent_open_time, "Post-MPV Vents", post_mpv_vents, "open"),
+        (spark_off_time, "Spark plug OFF", igniter_ch, "close")
+    ]
+
     if using_ox:
         events.append((ox_mpv_time, "Torch Ox MPV", ox_mpv_ch, "open"))
     else:
@@ -114,13 +130,9 @@ def countdown(phase: Phase) -> None:
         events.append((fuel_mpv_time, "Torch Fuel MPV", fuel_mpv_ch, "open"))
     else:
         phase.log("using_fuel is false, Fuel MPV will stay closed")
-    events.append((spark_off_time, "Spark plug OFF", igniter_ch, "close"))
     if using_spectre:
         events.append((config.get_var("spectre_ox_mpv_time"), "Spectre Ox MPV", config.get_vlv("spectre_ox_mpv"), "open"))
         events.append((config.get_var("spectre_fuel_mpv_time"), "Spectre Fuel MPV", config.get_vlv("spectre_fuel_mpv"), "open"))
-    events.append((torch_off_time, "Torch Ox MPV", ox_mpv_ch, "close"))
-    events.append((torch_off_time, "Torch Fuel MPV", fuel_mpv_ch, "close"))
-    events.append((vent_open_time, "Post-MPV Vents", post_mpv_vents, "open"))
 
     # When making a phase, remember to always use the "phase" version of blocking events!
     phase.log("Hit 'enter' to start countdown sequence") #SOP doc says it should be enter
@@ -155,8 +167,14 @@ def countdown(phase: Phase) -> None:
             last_logged_second = t_seconds
 
         #for the overpressure abort, separate from the ignition detection flag
-        readings: list[float] = [v for v in (ctrl.get(ch) for ch in torch_pts) if v is not None]
+        readings: list[float] = []
+        for ch in torch_pts:
+            value = ctrl.get(ch)
+            if value is not None:
+                readings.append(value)
+        
         overpressure, pc_now = check_overpressure(readings, vote_threshold, overpressure_threshold)
+        
         if overpressure and enable_overpressure_aborts:
             phase.log(f"Chamber OVERPRESSURE (Pc = {pc_now:.1f} psig > {overpressure_threshold} psig), aborting", color="red", bold=True)
             countdown_safe(phase)
@@ -172,22 +190,12 @@ def countdown(phase: Phase) -> None:
                 phase.log(f"{name}: {action} ({channel})", color="green")
                 done.add(i)
         
-        # If it is time for one of the valves to open and it hasn't yet, open them 
-        #if (now >= t_fuel) and (ctrl[fuel_mpv_ch] == CLOSED):
-        #    phase.log(f"Opening {fuel_mpv_ch}")
-        #    ctrl[fuel_mpv_ch] = OPEN
-        #if (now >= t_ox) and (ctrl[ox_mpv_ch] == CLOSED):
-        #    phase.log(f"Opening {ox_mpv_ch}")
-        #    ctrl[ox_mpv_ch] = OPEN
-        #if (now >= t_igniter) and (ctrl[igniter_ch] == CLOSED):
-        #    phase.log(f"Activating {igniter_ch}")
-        #    ctrl[igniter_ch] = OPEN
-        
         # If we are at or have exceeded the target time, close valves and return
         if t_ignition_detection_start <= now < t_ignition_detection_end:
             if not ignition_detection_started:
                 phase.log("Ignition detection started")
                 ignition_detection_started = True
+
             ok, pc = evaluate_ignition(readings, vote_threshold, lower, upper)
             pc_text: str = "no data" if pc is None else f"{pc:.1f}"
             if pc is not None:

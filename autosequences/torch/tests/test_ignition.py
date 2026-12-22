@@ -1,7 +1,14 @@
-# quick checks for the ignition detection logic 
+# quick checks for the ignition detection logic
 # uv run python test_ignition.py
+
+# Import torch_auto from parent folder
+import sys
+from pathlib import Path
+folder_path = Path("../").resolve()
+sys.path.insert(0, str(folder_path))
+
 from torch_auto import check_overpressure, evaluate_ignition
-  
+
 LOWER, UPPER, VOTE = 165, 242, 20
 
 assert evaluate_ignition([200, 201, 199], VOTE, LOWER, UPPER)[0] is True    # good ignition
