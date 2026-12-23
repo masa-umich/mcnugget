@@ -403,12 +403,36 @@ def sync_index_part(pair: ChannelPair, series, destination, counts):
     return missed, has_extra_timestamps
 
 
+def destination_has_samples(destination, target, bounds):
+    # A long gap between source recordings can contain a full recording here.
+    with destination.open_iterator(bounds, target.key, chunk_size=1) as iterator:
+        return any(len(part) for frame in iterator for part in frame.series)
+
+
 def sync_index(source, destination, pair: ChannelPair, counts, window) -> IndexStatus:
     index = IndexStatus(pair.source, pair.target)
 
     for series in iter_channel_series(source, pair.source, window):
         if len(series) == 0:
             continue
+
+        # A data write may span two index chunks. Any destination timestamp
+        # between them would shift the values after the gap.
+        if (
+            pair.already_exists
+            and not index.has_extra_timestamps
+            and not index.incomplete
+            and index.time_range is not None
+            and index.time_range.end < series.time_range.start
+        ):
+            gap = sy.TimeRange(index.time_range.end, series.time_range.start)
+            try:
+                index.has_extra_timestamps = destination_has_samples(
+                    destination, pair.target, gap
+                )
+            except WRITE_ERRORS as error:
+                print(f" ! Could not check {index.destination.name} in {gap}: {error}")
+                index.incomplete = True
 
         # Remember the full span of the source index for its data channels.
         if index.time_range is None:
