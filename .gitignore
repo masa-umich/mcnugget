@@ -7,3 +7,4 @@
 **/venv/
 **/synnax-logs/
 *xlsx*
+**/.env
